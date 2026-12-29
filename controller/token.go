@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,16 +33,63 @@ func (input *tokenAutoGroupsInput) UnmarshalJSON(data []byte) error {
 	return common.Unmarshal(data, &input.Groups)
 }
 
+var errInvalidTokenQuotaLimits = errors.New("invalid rolling quota limits")
+
+// A missing field leaves Value nil. An explicit object replaces all four limits.
+type tokenQuotaLimitsInput struct {
+	Value *model.TokenQuotaLimits
+}
+
+func (input *tokenQuotaLimitsInput) UnmarshalJSON(data []byte) error {
+	var fields map[string]*int64
+	if err := common.Unmarshal(data, &fields); err != nil || fields == nil {
+		return errInvalidTokenQuotaLimits
+	}
+	limits := model.TokenQuotaLimits{}
+	windows := map[string]*int64{
+		"5h": &limits.FiveHours, "24h": &limits.Day, "7d": &limits.Week, "30d": &limits.Month,
+	}
+	maxQuota := int64(maxTokenQuota())
+	for window, value := range fields {
+		target := windows[window]
+		if target == nil || value == nil || *value < 0 || *value > maxQuota {
+			return errInvalidTokenQuotaLimits
+		}
+		*target = *value
+	}
+	input.Value = &limits
+	return nil
+}
+
 type tokenRequest struct {
 	model.Token
-	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
+	AutoGroups  tokenAutoGroupsInput  `json:"auto_groups"`
+	QuotaLimits tokenQuotaLimitsInput `json:"quota_limits"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
 }
 
+func (request *tokenRequest) bind(c *gin.Context) bool {
+	err := c.ShouldBindJSON(request)
+	if errors.Is(err, errInvalidTokenQuotaLimits) {
+		common.ApiErrorT(c, "Rolling quota limits must be non-negative integers within the allowed quota range")
+		return false
+	}
+	if err == nil && request.QuotaLimits.Value != nil {
+		err = request.SetQuotaLimits(*request.QuotaLimits.Value)
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return false
+	}
+	return true
+}
+
 type tokenResponse struct {
 	*model.Token
-	AutoGroups []string `json:"auto_groups"`
+	AutoGroups  []string                `json:"auto_groups"`
+	QuotaLimits *model.TokenQuotaLimits `json:"quota_limits,omitempty"`
+	QuotaUsage  *model.TokenQuotaLimits `json:"quota_usage,omitempty"`
 }
 
 func maxTokenQuota() int {
@@ -71,12 +119,46 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
 }
 
-func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
+func loadTokenQuotas(responses ...*tokenResponse) error {
+	var ids []int
+	for _, response := range responses {
+		if response == nil || response.RollingLimits == "" {
+			continue
+		}
+		limits, err := response.GetQuotaLimits()
+		if err != nil {
+			return err
+		}
+		response.QuotaLimits = &limits
+		ids = append(ids, response.Id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	usage, err := model.TokenQuotaUsage(ids)
+	if err != nil {
+		return err
+	}
+	for _, response := range responses {
+		if response != nil && response.QuotaLimits != nil {
+			response.QuotaUsage = common.GetPointer(usage[response.Id])
+		}
+	}
+	return nil
+}
+
+func respondTokenPage(c *gin.Context, pageInfo *common.PageInfo, tokens []*model.Token, total int64) {
 	maskedTokens := make([]*tokenResponse, 0, len(tokens))
 	for _, token := range tokens {
 		maskedTokens = append(maskedTokens, buildMaskedTokenResponse(token))
 	}
-	return maskedTokens
+	if err := loadTokenQuotas(maskedTokens...); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(maskedTokens)
+	common.ApiSuccess(c, pageInfo)
 }
 
 func getTokenRequestUserGroup(c *gin.Context) (string, error) {
@@ -138,9 +220,7 @@ func GetAllTokens(c *gin.Context) {
 		return
 	}
 	total, _ := model.CountUserTokens(userId)
-	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
-	common.ApiSuccess(c, pageInfo)
+	respondTokenPage(c, pageInfo, tokens, total)
 }
 
 func SearchTokens(c *gin.Context) {
@@ -155,9 +235,7 @@ func SearchTokens(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
-	common.ApiSuccess(c, pageInfo)
+	respondTokenPage(c, pageInfo, tokens, total)
 }
 
 func GetToken(c *gin.Context) {
@@ -172,7 +250,12 @@ func GetToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, buildMaskedTokenResponse(token))
+	response := buildMaskedTokenResponse(token)
+	if err := loadTokenQuotas(response); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, response)
 }
 
 func GetTokenAutoGroups(c *gin.Context) {
@@ -254,6 +337,20 @@ func GetTokenUsage(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
 		return
 	}
+	if token.Id != c.GetInt("token_id") || token.UserId != c.GetInt("id") {
+		common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
+		return
+	}
+	// Keep the live quota counters from Redis, but read the rolling policy
+	// from the same database as the events, including newly enabled limits.
+	if common.RedisEnabled {
+		current, err := model.GetTokenByIds(token.Id, token.UserId)
+		if err != nil || current.Key != token.Key || current.Status == common.TokenStatusDisabled {
+			common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
+			return
+		}
+		token.RollingLimits = current.RollingLimits
+	}
 
 	expiredAt := token.ExpiredTime
 	if expiredAt == -1 {
@@ -270,6 +367,15 @@ func GetTokenUsage(c *gin.Context) {
 		"model_limits":         token.GetModelLimitsMap(),
 		"model_limits_enabled": token.ModelLimitsEnabled,
 		"expires_at":           expiredAt,
+	}
+	if token.RollingLimits != "" {
+		response := &tokenResponse{Token: token}
+		if err := loadTokenQuotas(response); err != nil {
+			common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
+			return
+		}
+		data["quota_limits"] = response.QuotaLimits
+		data["quota_usage"] = response.QuotaUsage
 	}
 	// 用户额度只在令牌允许时返回；IP 白名单已由 TokenAuthReadOnly 检查。
 	if token.AllowUserQuotaQuery {
@@ -298,9 +404,7 @@ func GetTokenUsage(c *gin.Context) {
 
 func AddToken(c *gin.Context) {
 	request := tokenRequest{}
-	err := c.ShouldBindJSON(&request)
-	if err != nil {
-		common.ApiError(c, err)
+	if !request.bind(c) {
 		return
 	}
 	token := request.Token
@@ -356,6 +460,7 @@ func AddToken(c *gin.Context) {
 		ExpiredTime:        token.ExpiredTime,
 		RemainQuota:        token.RemainQuota,
 		UnlimitedQuota:     token.UnlimitedQuota,
+		RollingLimits:      token.RollingLimits,
 		ModelLimitsEnabled: token.ModelLimitsEnabled,
 		ModelLimits:        token.ModelLimits,
 		AllowIps:           token.AllowIps,
@@ -371,6 +476,13 @@ func AddToken(c *gin.Context) {
 	}
 	params["id"] = cleanToken.Id
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+	if cleanToken.RollingLimits != "" {
+		response := buildMaskedTokenResponse(&cleanToken)
+		response.QuotaLimits = request.QuotaLimits.Value
+		response.QuotaUsage = &model.TokenQuotaLimits{}
+		common.ApiSuccess(c, response)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -403,9 +515,7 @@ func UpdateToken(c *gin.Context) {
 	userId := c.GetInt("id")
 	statusOnly := c.Query("status_only")
 	request := tokenRequest{}
-	err := c.ShouldBindJSON(&request)
-	if err != nil {
-		common.ApiError(c, err)
+	if !request.bind(c) {
 		return
 	}
 	token := request.Token
@@ -453,6 +563,9 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.ExpiredTime = token.ExpiredTime
 		cleanToken.RemainQuota = token.RemainQuota
 		cleanToken.UnlimitedQuota = token.UnlimitedQuota
+		if request.QuotaLimits.Value != nil {
+			cleanToken.RollingLimits = token.RollingLimits
+		}
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
 		cleanToken.ModelLimits = token.ModelLimits
 		cleanToken.AllowIps = token.AllowIps
@@ -470,7 +583,18 @@ func UpdateToken(c *gin.Context) {
 			}
 		}
 	}
-	err = cleanToken.Update()
+	// Resolve the response before committing so a failed usage lookup cannot
+	// report an error after the configuration has already changed.
+	response := buildMaskedTokenResponse(cleanToken)
+	if err := loadTokenQuotas(response); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if statusOnly != "" {
+		err = cleanToken.SelectUpdate()
+	} else {
+		err = cleanToken.UpdateSettings(request.QuotaLimits.Value != nil)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -488,6 +612,7 @@ func UpdateToken(c *gin.Context) {
 			{"expired_time", previous.ExpiredTime != cleanToken.ExpiredTime},
 			{"remain_quota", previous.RemainQuota != cleanToken.RemainQuota},
 			{"unlimited_quota", previous.UnlimitedQuota != cleanToken.UnlimitedQuota},
+			{"quota_limits", previous.RollingLimits != cleanToken.RollingLimits},
 			{"model_limits_enabled", previous.ModelLimitsEnabled != cleanToken.ModelLimitsEnabled},
 			{"model_limits", previous.ModelLimits != cleanToken.ModelLimits},
 			{"allow_ips", (previous.AllowIps == nil) != (cleanToken.AllowIps == nil) ||
@@ -504,11 +629,7 @@ func UpdateToken(c *gin.Context) {
 		params["changed_fields"] = changedFields
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    buildMaskedTokenResponse(cleanToken),
-	})
+	common.ApiSuccess(c, response)
 }
 
 type TokenBatch struct {

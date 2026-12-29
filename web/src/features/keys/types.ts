@@ -18,9 +18,16 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import { QUOTA_WINDOWS } from './constants'
+
 // ============================================================================
 // API Key Schema & Types
 // ============================================================================
+
+const windowQuotas = z.partialRecord(
+  z.enum(QUOTA_WINDOWS),
+  z.int().nonnegative()
+)
 
 export const apiKeySchema = z.object({
   id: z.number(),
@@ -30,6 +37,8 @@ export const apiKeySchema = z.object({
   remain_quota: z.number(),
   used_quota: z.number(),
   unlimited_quota: z.boolean(),
+  quota_limits: windowQuotas.optional(),
+  quota_usage: windowQuotas.optional(),
   expired_time: z.number(), // -1 for never expires
   created_time: z.number(),
   accessed_time: z.number(),
@@ -87,6 +96,7 @@ export interface SearchApiKeysParams {
 export interface ApiKeyFormData {
   name: string
   remain_quota: number
+  quota_limits?: Record<(typeof QUOTA_WINDOWS)[number], number>
   expired_time: number
   unlimited_quota: boolean
   model_limits_enabled: boolean

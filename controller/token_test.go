@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -30,9 +31,10 @@ import (
 )
 
 type tokenAPIResponse struct {
-	Success bool            `json:"success"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data"`
+	Success    bool            `json:"success"`
+	Message    string          `json:"message"`
+	MessageKey string          `json:"message_key"`
+	Data       json.RawMessage `json:"data"`
 }
 
 type tokenPageResponse struct {
@@ -40,10 +42,13 @@ type tokenPageResponse struct {
 }
 
 type tokenResponseItem struct {
-	ID     int    `json:"id"`
-	Name   string `json:"name"`
-	Key    string `json:"key"`
-	Status int    `json:"status"`
+	ID             int              `json:"id"`
+	Name           string           `json:"name"`
+	Key            string           `json:"key"`
+	Status         int              `json:"status"`
+	UnlimitedQuota bool             `json:"unlimited_quota"`
+	QuotaLimits    map[string]int64 `json:"quota_limits"`
+	QuotaUsage     map[string]int64 `json:"quota_usage"`
 }
 
 type tokenKeyResponse struct {
@@ -638,6 +643,207 @@ func TestTokenAllowUserQuotaQueryOnCreateAndUpdate(t *testing.T) {
 				assert.Equal(t, tc.want, returned.AllowUserQuotaQuery)
 			}
 		})
+	}
+}
+
+func TestTokenRollingQuotaAPI(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousUnit, previousRedis := common.QuotaPerUnit, common.RedisEnabled
+	previousMaxTokens := operation_setting.GetMaxUserTokens()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.QuotaPerUnit, common.RedisEnabled = previousUnit, previousRedis
+		operation_setting.GetTokenSetting().MaxUserTokens = previousMaxTokens
+	})
+	common.QuotaPerUnit = 500_000
+	operation_setting.GetTokenSetting().MaxUserTokens = 10
+	db := openTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaEvent{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	owner := model.User{Username: "rolling-owner", Password: "placeholder", Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1}
+	require.NoError(t, db.Create(&owner).Error)
+	otherID := owner.Id + 1
+
+	zero := map[string]int64{"5h": 0, "24h": 0, "7d": 0, "30d": 0}
+	limits := map[string]int64{"5h": 20, "24h": 50, "7d": 100, "30d": int64(maxTokenQuota())}
+	body := gin.H{
+		"name": "rolling", "user_id": otherID, "group": "default", "allow_ips": "", "expired_time": -1,
+		"unlimited_quota": true, "remain_quota": 123, "allow_user_quota_query": false,
+		"quota_limits": limits, "quota_usage": gin.H{"5h": 999},
+	}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, owner.Id)
+	AddToken(ctx)
+	created := decodeAPIResponse(t, recorder)
+	require.True(t, created.Success, created.Message)
+	var item tokenResponseItem
+	require.NoError(t, common.Unmarshal(created.Data, &item))
+	first, err := model.GetTokenByIds(item.ID, owner.Id)
+	require.NoError(t, err)
+	assert.Equal(t, first.GetMaskedKey(), item.Key)
+	assert.True(t, item.UnlimitedQuota)
+	assert.Equal(t, limits, item.QuotaLimits)
+	assert.Equal(t, zero, item.QuotaUsage)
+	assert.NotContains(t, recorder.Body.String(), first.Key)
+
+	second := seedToken(t, db, owner.Id, "rolling", "syntheticsecondkey")
+	second.UnlimitedQuota = false
+	require.NoError(t, second.SetQuotaLimits(model.TokenQuotaLimits{Day: 40}))
+	require.NoError(t, second.Update())
+	plain := seedToken(t, db, owner.Id, "plain", "syntheticplainkey")
+	foreign := seedToken(t, db, otherID, "rolling", "syntheticforeignkey")
+	for id, amount := range map[int]int{first.Id: 4, second.Id: 9} {
+		eventID, err := model.ReserveRollingQuota(id, 0, amount)
+		require.NoError(t, err)
+		require.Positive(t, eventID)
+	}
+	now := common.GetTimestamp()
+	require.NoError(t, db.Create(&[]model.TokenQuotaEvent{
+		{TokenID: first.Id, OccurredAt: now - 6*3600, Amount: 3},
+		{TokenID: first.Id, OccurredAt: now - 2*86400, Amount: 4},
+		{TokenID: first.Id, OccurredAt: now - 8*86400, Amount: 5},
+		{TokenID: first.Id, OccurredAt: now - 31*86400, Amount: 6},
+	}).Error)
+	usage := map[string]int64{"5h": 4, "24h": 7, "7d": 11, "30d": 16}
+	for _, tc := range []struct {
+		path    string
+		handler gin.HandlerFunc
+		count   int
+	}{
+		{"/api/token/?size=10", GetAllTokens, 3},
+		{"/api/token/search?keyword=rolling&size=10", SearchTokens, 2},
+	} {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodGet, tc.path, nil, owner.Id)
+		tc.handler(ctx)
+		response := decodeAPIResponse(t, recorder)
+		require.True(t, response.Success, response.Message)
+		var page tokenPageResponse
+		require.NoError(t, common.Unmarshal(response.Data, &page))
+		require.Len(t, page.Items, tc.count)
+		byID := make(map[int]tokenResponseItem)
+		for _, row := range page.Items {
+			byID[row.ID] = row
+		}
+		assert.NotContains(t, byID, foreign.Id)
+		assert.Equal(t, limits, byID[first.Id].QuotaLimits)
+		assert.Equal(t, usage, byID[first.Id].QuotaUsage)
+		assert.Equal(t, map[string]int64{"5h": 0, "24h": 40, "7d": 0, "30d": 0}, byID[second.Id].QuotaLimits)
+		assert.Equal(t, map[string]int64{"5h": 9, "24h": 9, "7d": 9, "30d": 9}, byID[second.Id].QuotaUsage)
+		if tc.count == 3 {
+			require.Contains(t, byID, plain.Id)
+			assert.Nil(t, byID[plain.Id].QuotaLimits)
+			assert.Nil(t, byID[plain.Id].QuotaUsage)
+		} else {
+			assert.NotContains(t, byID, plain.Id)
+		}
+	}
+
+	router := gin.New()
+	router.GET("/api/usage/token/", middleware.TokenAuthReadOnly(), GetTokenUsage)
+	request := httptest.NewRequest(http.MethodGet, "/api/usage/token/", nil)
+	request.Header.Set("Authorization", "Bearer sk-"+first.Key)
+	recorder = httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var self struct {
+		Code bool              `json:"code"`
+		Data tokenResponseItem `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &self))
+	require.True(t, self.Code)
+	assert.Equal(t, limits, self.Data.QuotaLimits)
+	assert.Equal(t, usage, self.Data.QuotaUsage)
+	assert.True(t, self.Data.UnlimitedQuota)
+	assert.NotContains(t, recorder.Body.String(), `"user_quota"`)
+	assert.NotContains(t, recorder.Body.String(), first.Key)
+
+	detail := func(userID int) tokenAPIResponse {
+		id := strconv.Itoa(first.Id)
+		ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/"+id, nil, userID)
+		ctx.Params = gin.Params{{Key: "id", Value: id}}
+		GetToken(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	assert.False(t, detail(otherID).Success)
+	body["id"] = first.Id
+	body["quota_limits"] = gin.H{}
+	ctx, recorder = newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, otherID)
+	UpdateToken(ctx)
+	assert.False(t, decodeAPIResponse(t, recorder).Success)
+
+	const invalidMessage = "Rolling quota limits must be non-negative integers within the allowed quota range"
+	for _, invalid := range []any{
+		nil, false, "{}", []int{}, gin.H{"1h": 1}, gin.H{"5H": 1}, gin.H{"5h": nil},
+		gin.H{"24h": -1}, gin.H{"7d": 1.5}, gin.H{"30d": "10"}, gin.H{"5h": true},
+		gin.H{"30d": maxTokenQuota() + 1}, gin.H{"5h": uint64(1) << 63},
+	} {
+		body["quota_limits"] = invalid
+		for _, op := range []struct {
+			method  string
+			handler gin.HandlerFunc
+		}{{http.MethodPost, AddToken}, {http.MethodPut, UpdateToken}} {
+			ctx, recorder := newAuthenticatedContext(t, op.method, "/api/token/", body, owner.Id)
+			op.handler(ctx)
+			response := decodeAPIResponse(t, recorder)
+			require.False(t, response.Success, "%s accepted %#v", op.method, invalid)
+			assert.Equal(t, invalidMessage, response.MessageKey, "%s: %#v", op.method, invalid)
+		}
+	}
+	count, err := model.CountUserTokens(owner.Id)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, count)
+
+	delete(body, "quota_limits")
+	for _, tc := range []struct {
+		name        string
+		input, want map[string]int64
+		statusOnly  bool
+		changed     bool
+	}{
+		{name: "omit", want: limits},
+		{name: "status only", input: zero, want: limits, statusOnly: true},
+		{name: "replace", input: map[string]int64{"7d": 65}, want: map[string]int64{"5h": 0, "24h": 0, "7d": 65, "30d": 0}, changed: true},
+		{name: "clear with empty object", input: map[string]int64{}, changed: true},
+		{name: "restore", input: limits, want: limits, changed: true},
+		{name: "clear with zeros", input: zero, changed: true},
+	} {
+		path := "/api/token/"
+		edit := maps.Clone(body)
+		if tc.input != nil {
+			edit["quota_limits"] = tc.input
+		}
+		if tc.statusOnly {
+			path += "?status_only=true"
+			edit["status"] = common.TokenStatusDisabled
+		}
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, path, edit, owner.Id)
+		UpdateToken(ctx)
+		for _, response := range []tokenAPIResponse{decodeAPIResponse(t, recorder), detail(owner.Id)} {
+			require.True(t, response.Success, "%s: %s", tc.name, response.Message)
+			var updated tokenResponseItem
+			require.NoError(t, common.Unmarshal(response.Data, &updated))
+			assert.Equal(t, tc.want, updated.QuotaLimits, tc.name)
+			if tc.want == nil {
+				assert.NotContains(t, string(response.Data), `"quota_limits"`)
+				assert.NotContains(t, string(response.Data), `"quota_usage"`)
+			} else {
+				assert.Equal(t, usage, updated.QuotaUsage, tc.name)
+			}
+			if tc.statusOnly {
+				assert.Equal(t, common.TokenStatusDisabled, updated.Status)
+			}
+		}
+		wantAudit := model.AuditFields{"id": first.Id, "name": first.Name}
+		if tc.statusOnly {
+			wantAudit["from"], wantAudit["to"] = common.TokenStatusEnabled, common.TokenStatusDisabled
+		} else if tc.changed {
+			wantAudit["changed_fields"] = []string{"quota_limits"}
+		} else {
+			wantAudit["changed_fields"] = []string{}
+		}
+		assert.Equal(t, wantAudit, tokenAuditParams(ctx), tc.name)
 	}
 }
 

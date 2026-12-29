@@ -184,6 +184,11 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 						usage.OutputTokenDetails.AudioTokens += realtimeUsage.OutputTokenDetails.AudioTokens
 						usage.OutputTokenDetails.TextTokens += realtimeUsage.OutputTokenDetails.TextTokens
 						quota, err = preConsumeUsage(c, info, usage, sumUsage)
+						if err != nil && info.TokenRollingQuota {
+							// Already in sumUsage: the closing flush must not add it again.
+							usage = &dto.RealtimeUsage{}
+							localUsage = &dto.RealtimeUsage{}
+						}
 						if err != nil {
 							errChan <- fmt.Errorf("error consume usage: %v", err)
 							return
@@ -205,6 +210,9 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 						localUsage.InputTokenDetails.TextTokens += textToken
 						localUsage.InputTokenDetails.AudioTokens += audioToken
 						quota, err = preConsumeUsage(c, info, localUsage, sumUsage)
+						if err != nil && info.TokenRollingQuota {
+							localUsage = &dto.RealtimeUsage{}
+						}
 						if err != nil {
 							errChan <- fmt.Errorf("error consume usage: %v", err)
 							return

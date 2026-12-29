@@ -82,6 +82,9 @@ func runSubscriptionQuotaResetOnce() {
 	}
 	lastCleanup := time.Unix(subscriptionCleanupLast.Load(), 0)
 	if time.Since(lastCleanup) >= subscriptionCleanupInterval {
+		if err := model.DeleteExpiredTokenQuotaEvents(time.Now().Unix()); err != nil {
+			logger.LogWarn(ctx, common.LogText("rolling quota history cleanup failed: %v", err))
+		}
 		if _, err := model.CleanupSubscriptionPreConsumeRecords(7 * 24 * 3600); err == nil {
 			subscriptionCleanupLast.Store(time.Now().Unix())
 		}

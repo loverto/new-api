@@ -32,6 +32,8 @@ type BillingSession struct {
 	funding          FundingSource
 	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
 	tokenConsumed    int    // 令牌额度实际扣减量
+	rollingEvent     int64  // One hold shared across retries, zero for an unconfigured key.
+	realtimeUsage    int    // Cumulative response charges covered by the same hold.
 	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool   // 是否命中信任额度旁路
 	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
@@ -47,12 +49,15 @@ type BillingSession struct {
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.settled {
+	if s.settled || s.refunded {
 		return nil
 	}
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
 		s.settled = true
+		if actualQuota == 0 {
+			return model.SetRollingQuota(s.relayInfo.TokenId, s.rollingEvent, 0)
+		}
 		return nil
 	}
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
@@ -81,6 +86,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		s.relayInfo.SubscriptionPostDelta += sub.settledDelta
 	}
 	s.settled = true
+	if s.rollingEvent != 0 {
+		return errors.Join(tokenErr, model.SetRollingQuota(s.relayInfo.TokenId, s.rollingEvent, actualQuota))
+	}
 	return tokenErr
 }
 
@@ -93,6 +101,9 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	}
 	s.refunded = true
 	s.mu.Unlock()
+
+	// Release the hold before the next request, independently of async wallet refunds.
+	s.cancelRollingQuota()
 
 	logger.LogInfo(c, common.LogText("user %d request failed, refunding the pre-consumed quota (token_quota=%s, funding=%s)",
 		s.relayInfo.UserId,
@@ -140,7 +151,7 @@ func (s *BillingSession) needsRefundLocked() bool {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
-	if s.tokenConsumed > 0 {
+	if s.tokenConsumed > 0 || s.rollingEvent != 0 {
 		return true
 	}
 	// 订阅可能在 tokenConsumed=0 时仍预扣了额度
@@ -167,7 +178,26 @@ func (s *BillingSession) ReserveBeforeSubmit(targetQuota int) error {
 func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.reserveLocked(targetQuota, requireAvailableQuota)
+}
 
+// Realtime settles the aggregate once on close. Grow the existing reservation
+// rather than charging each response on top of that final settlement.
+func (s *BillingSession) reserveRealtime(quota int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if quota < 0 || quota > common.MaxQuota-s.realtimeUsage {
+		return errors.New("realtime quota exceeds the per-request range")
+	}
+	total := s.realtimeUsage + quota
+	if err := s.reserveLocked(total, true); err != nil {
+		return err
+	}
+	s.realtimeUsage = total
+	return nil
+}
+
+func (s *BillingSession) reserveLocked(targetQuota int, requireAvailableQuota bool) error {
 	if s.relayInfo != nil {
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
@@ -218,15 +248,14 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	}
 
 	// ---- 1) 预扣令牌额度 ----
-	if effectiveQuota > 0 {
-		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
-			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
-		}
-		s.tokenConsumed = effectiveQuota
+	if apiErr := s.reserveToken(effectiveQuota); apiErr != nil {
+		return apiErr
 	}
+	s.tokenConsumed = effectiveQuota
 
 	// ---- 2) 预扣资金来源 ----
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
+		s.cancelRollingQuota()
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
 			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
@@ -315,11 +344,43 @@ func (s *BillingSession) rollbackFundingReserve(delta int) {
 	}
 }
 
-func (s *BillingSession) reserveToken(delta int) error {
-	if delta <= 0 || s.relayInfo.IsPlayground {
+func (s *BillingSession) cancelRollingQuota() {
+	if err := model.SetRollingQuota(s.relayInfo.TokenId, s.rollingEvent, 0); err != nil {
+		common.SysError(common.LogText("failed to release rolling quota for token %d: %v", s.relayInfo.TokenId, err))
+	}
+}
+
+func (s *BillingSession) reserveToken(delta int) *types.NewAPIError {
+	if s.relayInfo.IsPlayground {
+		return nil
+	}
+	// A zero group multiplier is free even with free-model pre-consume
+	// enabled. A zero input estimate in a paid group still needs a hold.
+	freeGroup := delta == 0 && s.relayInfo.PriceData.GroupRatioInfo.GroupRatio == 0
+	if s.relayInfo.TokenRollingQuota && !freeGroup {
+		// Even a zero estimate may settle to a non-zero charge. The ordinary
+		// free-model path skips billing entirely and creates no reservation.
+		id, err := model.ReserveRollingQuota(s.relayInfo.TokenId, s.rollingEvent, s.preConsumedQuota+delta)
+		if err != nil {
+			var exceeded *model.RollingQuotaExceeded
+			if errors.As(err, &exceeded) {
+				msg := i18n.Translate(s.lang, i18n.MsgQuotaTokenRolling, map[string]any{"Window": exceeded.Window})
+				return types.NewErrorWithStatusCode(errors.New(msg), types.ErrorCodePreConsumeTokenQuotaFailed,
+					http.StatusTooManyRequests, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+			}
+			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		}
+		s.rollingEvent = id
+	}
+	if delta <= 0 {
 		return nil
 	}
 	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
+		if rollbackErr := model.SetRollingQuota(s.relayInfo.TokenId, s.rollingEvent, s.preConsumedQuota); rollbackErr != nil {
+			common.SysError(common.LogText("failed to roll back rolling quota for token %d: %v", s.relayInfo.TokenId, rollbackErr))
+		} else if s.preConsumedQuota == 0 {
+			s.rollingEvent = 0
+		}
 		return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 	}
 	return nil
@@ -328,7 +389,7 @@ func (s *BillingSession) reserveToken(delta int) error {
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume {
+	if s.relayInfo.ForcePreConsume || s.relayInfo.TokenRollingQuota {
 		return false
 	}
 
@@ -365,6 +426,7 @@ func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 func (s *BillingSession) syncRelayInfo() {
 	info := s.relayInfo
 	info.FinalPreConsumedQuota = s.preConsumedQuota
+	info.TokenQuotaEventID = s.rollingEvent
 	info.BillingSource = s.funding.Source()
 
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {

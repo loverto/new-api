@@ -18,6 +18,18 @@ func newTokenAutoGroupsContext() *gin.Context {
 	return ctx
 }
 
+func TestTokenRollingQuotaContext(t *testing.T) {
+	ctx := newTokenAutoGroupsContext()
+	token := &model.Token{Id: 1, UserId: 2, UnlimitedQuota: true}
+	require.NoError(t, token.SetQuotaLimits(model.TokenQuotaLimits{Week: 200}))
+	require.NoError(t, SetupContextForToken(ctx, token))
+	assert.True(t, common.GetContextKeyBool(ctx, constant.ContextKeyTokenRollingQuota))
+	assert.True(t, common.GetContextKeyBool(ctx, constant.ContextKeyTokenUnlimited))
+	require.NoError(t, token.SetQuotaLimits(model.TokenQuotaLimits{}))
+	require.NoError(t, SetupContextForToken(ctx, token))
+	assert.False(t, common.GetContextKeyBool(ctx, constant.ContextKeyTokenRollingQuota))
+}
+
 func TestSetupContextForTokenPreservesCustomAutoGroupsOrder(t *testing.T) {
 	ctx := newTokenAutoGroupsContext()
 	token := &model.Token{Id: 1, UserId: 2, AutoGroups: `["vip","default"]`}

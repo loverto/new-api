@@ -12,7 +12,89 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  database:
+    if: github.repository == 'loverto/new-api' && github.ref == 'refs/heads/siwc/rc53-compat'
+    name: Rolling quota on SQLite, MySQL and PostgreSQL (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DOCKER_BUILDKIT: '1'
+      MYSQL_IMAGE: mysql:5.7.44@sha256:4bc6bc963e6d8443453676cae56536f4b8156d78bae03c0145cbe47c2aad73bb
+      POSTGRES_IMAGE: postgres:16.16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+    steps:
+      - name: Check out the exact source revision
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Report gofmt differences on changed Go files
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            git diff --name-only --diff-filter=ACMR -z "$BEFORE" HEAD -- '*.go' | xargs -0 -r gofmt -l -d --
+          else
+            # A new branch or multi-commit push may lack the base in this shallow checkout.
+            git ls-files -z -- '*.go' | xargs -0 -r gofmt -l --
+          fi
+
+      - name: Build the model test binary and pull pinned database images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --progress=plain --platform linux/amd64 --file .github/siwc.Dockerfile \
+            --target model-test --tag "siwc-model-test:${GITHUB_SHA}" .
+          docker pull "$MYSQL_IMAGE"
+          docker pull "$POSTGRES_IMAGE"
+
+      - name: Require all three rolling quota database tests to pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          mysql_pw=$(openssl rand -hex 16)
+          pg_pw=$(openssl rand -hex 16)
+          printf '::add-mask::%s\n' "$mysql_pw" "$pg_pw"
+
+          # No host gateway, published ports or persistent database storage.
+          docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated quota-net
+          cleanup() {
+            docker rm -fv quota-mysql quota-postgres || true
+            docker network rm quota-net || true
+          }
+          trap cleanup EXIT
+          docker run --pull=never -d --network quota-net --name quota-mysql --tmpfs /var/lib/mysql \
+            -e MYSQL_DATABASE=quota_test -e MYSQL_USER=quota -e MYSQL_PASSWORD="$mysql_pw" \
+            -e MYSQL_ROOT_PASSWORD="$(openssl rand -hex 16)" "$MYSQL_IMAGE" \
+            --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+          docker run --pull=never -d --network quota-net --name quota-postgres --tmpfs /var/lib/postgresql/data \
+            -e POSTGRES_DB=quota_test -e POSTGRES_USER=quota -e POSTGRES_PASSWORD="$pg_pw" "$POSTGRES_IMAGE"
+
+          # Both official images use a temporary socket-only server during initialization.
+          until docker exec -e MYSQL_PWD="$mysql_pw" quota-mysql mysql -h quota-mysql -u quota -D quota_test -e 'SELECT 1' >/dev/null 2>&1 &&
+                docker exec -e PGPASSWORD="$pg_pw" quota-postgres psql -h quota-postgres -U quota -d quota_test -c 'SELECT 1' >/dev/null 2>&1; do
+            if (( SECONDS >= 120 )); then
+              echo '::error::Test databases did not become ready within 120 seconds'
+              exit 1
+            fi
+            sleep 2
+          done
+
+          log="$RUNNER_TEMP/rolling-quota.log"
+          docker run --rm --pull=never --network quota-net --read-only --tmpfs /tmp --cap-drop ALL \
+            -e "TEST_MYSQL_DSN=quota:${mysql_pw}@tcp(quota-mysql:3306)/quota_test?charset=utf8mb4&parseTime=true" \
+            -e "TEST_POSTGRES_DSN=postgres://quota:${pg_pw}@quota-postgres:5432/quota_test?sslmode=disable" \
+            "siwc-model-test:${GITHUB_SHA}" -test.run '^TestTokenRollingQuotaDatabaseMatrix$' \
+            -test.v -test.count=1 -test.timeout=3m | tee "$log"
+          for test in TestTokenRollingQuotaDatabaseMatrix{,/sqlite,/mysql,/postgres}; do
+            grep -q "^[[:space:]]*--- PASS: ${test} " "$log" || { echo "::error::Missing PASS: ${test}"; exit 1; }
+          done
+
   build:
+    needs: database
     if: github.repository == 'loverto/new-api' && github.ref == 'refs/heads/siwc/rc53-compat'
     name: Test and package linux/${{ matrix.arch }}
     strategy:

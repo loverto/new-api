@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
@@ -28,6 +29,177 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestTokenRollingQuotaBilling(t *testing.T) {
+	setupSubscriptionSettleTables(t)
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaEvent{}))
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Where("token_id IN ?", []int{101, 102}).Delete(&model.TokenQuotaEvent{}).Error)
+	})
+	oldTrust := operation_setting.GetQuotaSetting().TrustQuotaUSD
+	operation_setting.GetQuotaSetting().TrustQuotaUSD = 1
+	t.Cleanup(func() { operation_setting.GetQuotaSetting().TrustQuotaUSD = oldTrust })
+	const balance = 20_000_000
+	seedUser(t, 101, balance)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set("token_quota", balance)
+	create := func(id, remain int, unlimited bool, limits model.TokenQuotaLimits) model.Token {
+		token := model.Token{Id: id, UserId: 101, Key: fmt.Sprintf("fixture-%d", id), RemainQuota: remain, UnlimitedQuota: unlimited}
+		require.NoError(t, token.SetQuotaLimits(limits))
+		require.NoError(t, token.Insert())
+		return token
+	}
+	a := create(101, 0, true, model.TokenQuotaLimits{FiveHours: 100, Month: 200})
+	b := create(102, 60, false, model.TokenQuotaLimits{Week: 80})
+	request := func(token model.Token) *relaycommon.RelayInfo {
+		return &relaycommon.RelayInfo{
+			UserId: token.UserId, TokenId: token.Id, TokenKey: token.Key,
+			TokenUnlimited: token.UnlimitedQuota, TokenRollingQuota: token.RollingLimits != "",
+			PriceData:   hosttypes.PriceData{ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			UserSetting: dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: common.GetPointer(false)},
+		}
+	}
+	checkUsage := func(wantA, wantB int64) {
+		t.Helper()
+		totals, err := model.TokenQuotaUsage([]int{a.Id, b.Id})
+		require.NoError(t, err)
+		assert.Equal(t, wantA, totals[a.Id].FiveHours)
+		assert.Equal(t, wantB, totals[b.Id].Week)
+	}
+	// Lifetime-unlimited keys and trusted wallets still reserve rolling quota.
+	info := request(a)
+	require.Nil(t, PreConsumeBilling(c, 50, info))
+	require.Equal(t, 50, info.Billing.GetPreConsumedQuota())
+	eventID := info.TokenQuotaEventID
+	require.Positive(t, eventID)
+	require.Nil(t, PreConsumeBilling(c, 80, info)) // more expensive retry
+	require.Nil(t, PreConsumeBilling(c, 60, info))
+	require.Equal(t, eventID, info.TokenQuotaEventID)
+	checkUsage(80, 0)
+	denied := PreConsumeBilling(c, 101, info)
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
+	assert.True(t, types.IsSkipRetryError(denied))
+	assert.Contains(t, denied.Error(), "5h")
+	assert.Equal(t, balance-80, getUserQuota(t, a.UserId))
+	denied = PreConsumeBilling(c, 21, request(a))
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
+	checkUsage(80, 0)
+	for range 2 {
+		require.NoError(t, info.Billing.Settle(35))
+	}
+	info.Billing.Refund(c)
+	checkUsage(35, 0)
+	assert.Equal(t, 35, getTokenUsedQuota(t, a.Id))
+	assert.Equal(t, balance-35, getUserQuota(t, a.UserId))
+
+	// A finite lifetime balance is a separate ceiling. A failed reservation
+	// consumes neither rolling quota nor wallet funds.
+	denied = PreConsumeBilling(c, 61, request(b))
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusForbidden, denied.StatusCode)
+	checkUsage(35, 0)
+	other := request(b)
+	require.Nil(t, PreConsumeBilling(c, 30, other))
+	checkUsage(35, 30)
+	other.Billing.Refund(c)
+	other.Billing.Refund(c)
+	checkUsage(35, 0)
+	require.Eventually(t, func() bool {
+		var token model.Token
+		return model.DB.First(&token, b.Id).Error == nil && token.RemainQuota == 60
+	}, 3*time.Second, 5*time.Millisecond)
+	assert.Equal(t, balance-35, getUserQuota(t, a.UserId))
+
+	// A zero-cost settlement releases its entire estimate. A response that
+	// exceeds its estimate is accounted for in full, not silently discounted.
+	free := request(a)
+	require.Nil(t, PreConsumeBilling(c, 20, free))
+	require.NoError(t, free.Billing.Settle(0))
+	checkUsage(35, 0)
+	paid := request(a)
+	require.Nil(t, PreConsumeBilling(c, 65, paid))
+	require.NoError(t, paid.Billing.Settle(70))
+	checkUsage(105, 0)
+	denied = PreConsumeBilling(c, 1, request(a))
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
+	require.NotNil(t, PreConsumeBilling(c, 0, request(a)), "a paid model with a zero estimate must still be denied")
+	zero := request(a)
+	zero.PriceData.GroupRatioInfo.GroupRatio = 0
+	require.Nil(t, PreConsumeBilling(c, 0, zero))
+	require.NoError(t, zero.Billing.Settle(0))
+	checkUsage(105, 0)
+	require.NoError(t, PostConsumeQuota(request(b), 15, 0, false))
+	checkUsage(105, 15)
+	assert.Equal(t, balance-120, getUserQuota(t, a.UserId))
+
+	// A later task refund must target only the charge stored with that task.
+	seedChannel(t, 101)
+	task := &model.Task{TaskID: "synthetic", UserId: a.UserId, ChannelId: 101, Quota: 70,
+		PrivateData: model.TaskPrivateData{TokenId: a.Id, TokenQuotaEventID: paid.TokenQuotaEventID}}
+	require.NoError(t, task.Insert())
+	var reloaded model.Task
+	require.NoError(t, model.DB.First(&reloaded, task.ID).Error)
+	RecalculateTaskQuota(t.Context(), &reloaded, 25, common.NewMessage("test"))
+	checkUsage(60, 15)
+	require.True(t, RefundTaskQuota(t.Context(), &reloaded, "cancelled"))
+	checkUsage(35, 15)
+	assert.Equal(t, balance-50, getUserQuota(t, a.UserId))
+	legacy := request(b)
+	release, err := ReserveMidjourneyRollingQuota(legacy, 10)
+	require.NoError(t, err)
+	checkUsage(35, 25)
+	release()
+	checkUsage(35, 15)
+
+	release, err = ReserveMidjourneyRollingQuota(legacy, 10)
+	require.NoError(t, err)
+	mj := &model.Midjourney{UserId: b.UserId, ChannelId: 101, MjId: "synthetic-mj"}
+	prepared, err := PrepareMidjourneyTaskBilling(legacy, mj, 10, true)
+	require.NoError(t, err)
+	require.NoError(t, mj.Insert())
+	applied, err := SettleMidjourneyTaskBilling(legacy, mj, prepared)
+	require.NoError(t, err)
+	require.True(t, applied)
+	release()
+	checkUsage(35, 25)
+	persisted := getMidjourneyTask(t, mj.Id)
+	require.True(t, RefundMidjourneyQuota(t.Context(), &persisted, "cancelled"))
+	checkUsage(35, 15)
+
+	// No subscription: pre-consumption failed after both token holds.
+	subInfo := request(b)
+	subInfo.UserSetting.BillingPreference = "subscription_only"
+	subInfo.RequestId = "synthetic-no-plan"
+	require.NotNil(t, PreConsumeBilling(c, 20, subInfo))
+	checkUsage(35, 15)
+	assert.Equal(t, 45, getTokenRemainQuota(t, b.Id))
+	sub := seedSubscriptionPlanAndInstance(t, b.UserId, 500, 0, false, time.Hour)
+	subInfo.RequestId = "synthetic-plan"
+	require.Nil(t, PreConsumeBilling(c, 20, subInfo))
+	require.NoError(t, subInfo.Billing.Settle(10))
+	checkUsage(35, 25)
+	assert.EqualValues(t, 10, getSubscriptionUsed(t, sub.Id))
+	assert.Equal(t, balance-50, getUserQuota(t, a.UserId))
+
+	// A Realtime connection with two responses uses one reservation. The
+	// final aggregate replaces it, rather than being a third debit.
+	rt := request(a)
+	require.Nil(t, PreConsumeBilling(c, 10, rt))
+	session := rt.Billing.(*BillingSession)
+	require.NoError(t, session.reserveRealtime(8))
+	require.NoError(t, session.reserveRealtime(9))
+	checkUsage(52, 25)
+	require.Error(t, session.reserveRealtime(50))
+	require.NoError(t, session.Settle(17))
+	checkUsage(52, 25)
+	assert.Equal(t, balance-67, getUserQuota(t, a.UserId))
+}
 
 // The configured DSNs must point at isolated test databases. Each dialect runs
 // the real reservation, settlement and log paths with the same billing cases.

@@ -30,6 +30,24 @@ func CovertMjpActionToModelName(mjAction string) string {
 	return modelName
 }
 
+// The legacy submission path does not use BillingSession. The caller defers
+// the release before sending upstream; settlement transfers the hold to the task.
+func ReserveMidjourneyRollingQuota(info *relaycommon.RelayInfo, amount int) (func(), error) {
+	if !info.TokenRollingQuota || info.IsPlayground || amount == 0 {
+		return func() {}, nil
+	}
+	id, err := model.ReserveRollingQuota(info.TokenId, 0, amount)
+	if err != nil {
+		return nil, err
+	}
+	info.TokenQuotaEventID = id
+	return func() {
+		if err := model.SetRollingQuota(info.TokenId, info.TokenQuotaEventID, 0); err != nil {
+			common.SysError(common.LogText("failed to release rolling quota for token %d: %v", info.TokenId, err))
+		}
+	}, nil
+}
+
 // PrepareMidjourneyTaskBilling sets the durable refund marker before the task is inserted.
 func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, quota int, shouldBill bool) (bool, error) {
 	if task == nil {
@@ -85,6 +103,8 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 	task.TokenId = 0
 	if result.TokenApplied {
 		task.TokenId = relayInfo.TokenId
+		task.TokenQuotaEventID = relayInfo.TokenQuotaEventID
+		relayInfo.TokenQuotaEventID = 0
 	}
 	if updateErr := task.UpdateBillingState(); updateErr != nil {
 		return true, errors.Join(billingErr, fmt.Errorf("update Midjourney billing state: %w", updateErr))
@@ -105,6 +125,9 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	}
 
 	if task.TokenId > 0 {
+		if err := model.SetRollingQuota(task.TokenId, task.TokenQuotaEventID, 0); err != nil {
+			logger.LogWarn(ctx, common.LogText("failed to refund rolling quota for task %s: %v", task.MjId, err))
+		}
 		tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
 		if tokenKey != "" {
 			if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {

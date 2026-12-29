@@ -226,6 +226,11 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Description: "quota_not_enough",
 		}
 	}
+	release, err := service.ReserveMidjourneyRollingQuota(info, priceData.Quota)
+	if err != nil {
+		return &dto.MidjourneyResponse{Code: 4, Description: "quota_not_enough"}
+	}
+	defer release()
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
@@ -548,6 +553,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Code:        4,
 			Description: "quota_not_enough",
 		}
+	}
+	if consumeQuota {
+		release, err := service.ReserveMidjourneyRollingQuota(relayInfo, priceData.Quota)
+		if err != nil {
+			return &dto.MidjourneyResponse{Code: 4, Description: "quota_not_enough"}
+		}
+		defer release()
 	}
 
 	service.RequestPolicy(c).BeginAttempt(&model.Channel{Id: c.GetInt("channel_id")}, relayInfo.UsingGroup)

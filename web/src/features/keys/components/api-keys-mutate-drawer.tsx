@@ -42,6 +42,12 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import {
+  FieldDescription,
+  FieldGroup,
+  FieldLegend,
+  FieldSet,
+} from '@/components/ui/field'
+import {
   Form,
   FormControl,
   FormDescription,
@@ -79,7 +85,12 @@ import {
   getApiKey,
   getTokenAutoGroups,
 } from '../api'
-import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
+import {
+  ERROR_MESSAGES,
+  getQuotaWindowLabels,
+  QUOTA_WINDOWS,
+  SUCCESS_MESSAGES,
+} from '../constants'
 import {
   getApiKeyFormSchema,
   type ApiKeyFormValues,
@@ -223,12 +234,12 @@ export function ApiKeysMutateDrawer({
       return
     }
     if (isUpdate && (!apiKeyFetched || apiKeyFetching)) return
-    if (!isUpdate && statusLoading) return
+    if (statusLoading) return
 
     const target = isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
     if (initializedTarget === target) return
     if (isUpdate && currentRow) {
-      if (apiKeyData?.success && apiKeyData.data) {
+      if (apiKeyData?.success && apiKeyData.data?.id === currentRow.id) {
         form.reset(
           transformApiKeyToFormDefaults(
             apiKeyData.data,
@@ -361,9 +372,10 @@ export function ApiKeysMutateDrawer({
   }
 
   const { meta: currencyMeta } = getCurrencyDisplay()
-  const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
+  const currencyLabel = tokensOnly ? t('Tokens') : getCurrencyLabel()
   const quotaLabel = t('Quota ({{currency}})', { currency: currencyLabel })
+  const windowLabels = getQuotaWindowLabels(t)
   const quotaPlaceholder = tokensOnly
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
@@ -622,7 +634,7 @@ export function ApiKeysMutateDrawer({
                         <Input
                           {...field}
                           type='number'
-                          step={tokensOnly ? 1 : 0.01}
+                          step={tokensOnly ? 1 : 'any'}
                           placeholder={quotaPlaceholder}
                           onChange={(e) =>
                             field.onChange(
@@ -654,7 +666,9 @@ export function ApiKeysMutateDrawer({
                         {t('Unlimited Quota')}
                       </FormLabel>
                       <FormDescription className='text-xs'>
-                        {t('Enable unlimited quota for this API key')}
+                        {t(
+                          'Rolling limits still apply when the total quota is unlimited.'
+                        )}
                       </FormDescription>
                     </div>
                     <FormControl>
@@ -666,6 +680,43 @@ export function ApiKeysMutateDrawer({
                   </FormItem>
                 )}
               />
+
+              <FieldSet className='min-w-0 gap-2'>
+                <FieldLegend variant='label'>
+                  {t('Rolling quota limits ({{currency}})', {
+                    currency: currencyLabel,
+                  })}
+                </FieldLegend>
+                <FieldDescription className='text-xs'>
+                  {t(
+                    'Each request is checked against all limits using its estimated cost. Final charges may be higher. Leave blank or enter 0 to disable a limit.'
+                  )}
+                </FieldDescription>
+                <FieldGroup className='grid grid-cols-2 items-start gap-3 sm:grid-cols-4'>
+                  {QUOTA_WINDOWS.map((period) => (
+                    <FormField
+                      key={period}
+                      control={form.control}
+                      name={`quota_limit_amounts.${period}`}
+                      render={({ field }) => (
+                        <FormItem className='min-w-0'>
+                          <FormLabel className='text-xs'>
+                            {windowLabels[period]}
+                          </FormLabel>
+                          <FormControl>
+                            <Input
+                              {...field}
+                              inputMode={tokensOnly ? 'numeric' : 'decimal'}
+                              placeholder='0'
+                            />
+                          </FormControl>
+                          <FormMessage className='text-xs' />
+                        </FormItem>
+                      )}
+                    />
+                  ))}
+                </FieldGroup>
+              </FieldSet>
             </SideDrawerSection>
 
             <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>

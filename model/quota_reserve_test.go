@@ -1,15 +1,218 @@
 package model
 
 import (
+	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
+
+func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			var driver gorm.Dialector
+			versionSQL := "SELECT version()"
+			switch dialect {
+			case common.DatabaseTypeSQLite:
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "quota.db") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate")
+				versionSQL = "SELECT sqlite_version()"
+			case common.DatabaseTypeMySQL:
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case common.DatabaseTypePostgreSQL:
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			prefix := fmt.Sprintf("roll_%d_", time.Now().UnixNano())
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			oldDB, oldDialect := DB, common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(dialect)
+			initCol()
+			t.Cleanup(func() {
+				DB = oldDB
+				common.SetMainDatabaseType(oldDialect)
+				initCol()
+			})
+			var version string
+			require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			tables := []any{&Token{}, &Midjourney{}, &TokenQuotaEvent{}}
+			for _, table := range tables {
+				require.False(t, db.Migrator().HasTable(table))
+			}
+			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+
+			// Fresh install, then reproduce the pre-feature schema by removing
+			// exactly the new table and columns on these isolated test tables.
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(tables...))
+			}
+			legacy := createReserveTestToken(t, 321)
+			mj := &Midjourney{TokenId: legacy.Id, Quota: 7}
+			require.NoError(t, db.Create(mj).Error)
+			require.NoError(t, db.Migrator().DropTable(&TokenQuotaEvent{}))
+			require.NoError(t, db.Exec("ALTER TABLE "+prefix+"tokens DROP COLUMN rolling_limits").Error)
+			require.NoError(t, db.Exec("ALTER TABLE "+prefix+"midjourneys DROP COLUMN token_quota_event_id").Error)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(tables...))
+			}
+			saved := getTokenFromDB(t, legacy.Id)
+			assert.Equal(t, legacy.Key, saved.Key)
+			assert.Equal(t, 321, saved.RemainQuota)
+			assert.Empty(t, saved.RollingLimits)
+			require.True(t, db.Migrator().HasIndex(&Token{}, db.NamingStrategy.IndexName(prefix+"tokens", "key")))
+			require.Error(t, db.Create(&Token{UserId: legacy.UserId, Key: legacy.Key}).Error, "keys must remain unique")
+			var oldTask Midjourney
+			require.NoError(t, db.First(&oldTask, mj.Id).Error)
+			assert.Equal(t, 7, oldTask.Quota)
+			assert.Equal(t, legacy.Id, oldTask.TokenId)
+			assert.Zero(t, oldTask.TokenQuotaEventID)
+			id, err := ReserveRollingQuota(legacy.Id, 0, 1000)
+			require.NoError(t, err)
+			require.Zero(t, id)
+			t.Log("fresh and pre-feature schema: two migrations each, existing quota and key preserved")
+
+			a := createReserveTestToken(t, 300)
+			b := createReserveTestToken(t, 300)
+			require.Equal(t, a.UserId, b.UserId)
+			require.NoError(t, a.SetQuotaLimits(TokenQuotaLimits{FiveHours: 40, Day: 70, Week: 90, Month: 100}))
+			require.NoError(t, a.Update())
+			require.NoError(t, b.SetQuotaLimits(TokenQuotaLimits{Month: 200}))
+			require.NoError(t, b.Update())
+			// The lower bound of every rolling window is exclusive.
+			now := common.GetTimestamp()
+			for i, age := range []int64{10, 5 * rollingHour, rollingDay, 7 * rollingDay, 30 * rollingDay} {
+				require.NoError(t, db.Create(&TokenQuotaEvent{TokenID: a.Id, Amount: int64(1 << i), OccurredAt: now - age}).Error)
+			}
+			usage, err := rollingUsage(db, []int{a.Id, b.Id}, now, 0, 30*rollingDay)
+			require.NoError(t, err)
+			require.Equal(t, TokenQuotaLimits{1, 3, 7, 15}, usage[a.Id])
+			require.Zero(t, usage[b.Id])
+			usage, err = rollingUsage(db, []int{a.Id}, now-1, 0, 30*rollingDay)
+			require.NoError(t, err)
+			assert.Equal(t, TokenQuotaLimits{3, 7, 15, 31}, usage[a.Id])
+			require.NoError(t, DeleteExpiredTokenQuotaEvents(now))
+			var count int64
+			require.NoError(t, db.Model(&TokenQuotaEvent{}).Count(&count).Error)
+			require.EqualValues(t, 4, count)
+			for _, tc := range []struct {
+				limits TokenQuotaLimits
+				window string
+			}{
+				{TokenQuotaLimits{FiveHours: 1}, "5h"},
+				{TokenQuotaLimits{Day: 3}, "24h"},
+				{TokenQuotaLimits{Week: 7}, "7d"},
+				{TokenQuotaLimits{FiveHours: 99, Month: 15}, "30d"},
+			} {
+				require.NoError(t, a.SetQuotaLimits(tc.limits))
+				require.NoError(t, a.Update())
+				_, err := ReserveRollingQuota(a.Id, 0, 1)
+				var exceeded *RollingQuotaExceeded
+				require.ErrorAs(t, err, &exceeded)
+				assert.Equal(t, tc.window, exceeded.Window)
+			}
+			// Ten concurrent charges of 50 may reserve exactly four on B.
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			type admission struct {
+				id  int64
+				err error
+			}
+			results := make(chan admission, 10)
+			for range cap(results) {
+				wg.Go(func() {
+					<-start
+					id, err := ReserveRollingQuota(b.Id, 0, 50)
+					results <- admission{id, err}
+				})
+			}
+			close(start)
+			wg.Wait()
+			close(results)
+			var accepted []int64
+			for result := range results {
+				var exceeded *RollingQuotaExceeded
+				if errors.As(result.err, &exceeded) {
+					assert.Equal(t, "30d", exceeded.Window)
+					continue
+				}
+				require.NoError(t, result.err)
+				accepted = append(accepted, result.id)
+			}
+			require.Len(t, accepted, 4)
+			require.NoError(t, SetRollingQuota(a.Id, accepted[0], 0))
+			usage, err = TokenQuotaUsage([]int{a.Id, b.Id})
+			require.NoError(t, err)
+			assert.EqualValues(t, 15, usage[a.Id].Month)
+			assert.EqualValues(t, 200, usage[b.Id].Month)
+			for range 2 {
+				require.NoError(t, SetRollingQuota(b.Id, accepted[0], 10))
+				require.NoError(t, SetRollingQuota(b.Id, accepted[1], 0))
+			}
+			id, err = ReserveRollingQuota(b.Id, accepted[2], 140)
+			require.NoError(t, err)
+			assert.Equal(t, accepted[2], id)
+			usage, err = TokenQuotaUsage([]int{b.Id})
+			require.NoError(t, err)
+			assert.EqualValues(t, 200, usage[b.Id].Month)
+			assert.Equal(t, 300, getTokenFromDB(t, b.Id).RemainQuota, "reservations do not mint or spend lifetime quota")
+
+			// Repricing and refunding yesterday's task cannot alter the
+			// newer debits in the shorter windows.
+			require.NoError(t, db.Model(&TokenQuotaEvent{}).Where("id = ?", id).Update("occurred_at", now-rollingDay).Error)
+			require.NoError(t, SetRollingQuota(b.Id, id, 35))
+			usage, err = TokenQuotaUsage([]int{b.Id})
+			require.NoError(t, err)
+			assert.Equal(t, TokenQuotaLimits{60, 60, 95, 95}, usage[b.Id])
+			require.NoError(t, SetRollingQuota(b.Id, id, 0))
+			usage, err = TokenQuotaUsage([]int{b.Id})
+			require.NoError(t, err)
+			assert.Equal(t, TokenQuotaLimits{60, 60, 60, 60}, usage[b.Id])
+		})
+	}
+}
+
+func TestTokenRollingQuotaCache(t *testing.T) {
+	truncateTables(t)
+	useUserCacheMiniRedis(t)
+	token := createReserveTestToken(t, 100)
+	require.NoError(t, token.SetQuotaLimits(TokenQuotaLimits{FiveHours: 42}))
+	require.NoError(t, DB.Model(&token).Update("rolling_limits", token.RollingLimits).Error)
+	_, err := cacheInitToken(token)
+	require.NoError(t, err)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, token.RollingLimits, cached.RollingLimits)
+	require.NoError(t, token.SetQuotaLimits(TokenQuotaLimits{}))
+	require.NoError(t, token.Update())
+	fresh, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Empty(t, fresh.RollingLimits)
+}
 
 func createReserveTestUser(t *testing.T, quota int) User {
 	t.Helper()

@@ -91,16 +91,6 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	if relayInfo.UsePrice {
 		return 0, nil
 	}
-	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
-	if err != nil {
-		return 0, err
-	}
-
-	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
-	if err != nil {
-		return 0, err
-	}
-
 	modelName := relayInfo.OriginModelName
 	textInputTokens := usage.InputTokenDetails.TextTokens
 	textOutTokens := usage.OutputTokenDetails.TextTokens
@@ -140,6 +130,20 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	quota, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
 
+	if session, ok := relayInfo.Billing.(*BillingSession); ok && relayInfo.TokenRollingQuota {
+		if err := session.reserveRealtime(quota); err != nil {
+			return 0, err
+		}
+		return quota, nil
+	}
+	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
+	if err != nil {
+		return 0, err
+	}
+	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
+	if err != nil {
+		return 0, err
+	}
 	if userQuota < quota {
 		return 0, fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
 	}
@@ -433,7 +437,20 @@ type postConsumeQuotaResult struct {
 }
 
 func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool) error {
-	_, err := postConsumeQuotaWithResult(relayInfo, quota, preConsumedQuota, sendEmail)
+	// Standalone debits (notably Realtime response charges) have no
+	// BillingSession reservation for this increment.
+	var eventID int64
+	var err error
+	if quota > 0 && relayInfo.TokenRollingQuota && !relayInfo.IsPlayground {
+		eventID, err = model.ReserveRollingQuota(relayInfo.TokenId, 0, quota)
+		if err != nil {
+			return err
+		}
+	}
+	result, err := postConsumeQuotaWithResult(relayInfo, quota, preConsumedQuota, sendEmail)
+	if eventID != 0 && !result.FundingApplied {
+		return errors.Join(err, model.SetRollingQuota(relayInfo.TokenId, eventID, 0))
+	}
 	return err
 }
 

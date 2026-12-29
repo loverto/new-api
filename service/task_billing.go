@@ -134,6 +134,9 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
 	if task.PrivateData.TokenId <= 0 || delta == 0 {
 		return
 	}
+	if err := model.SetRollingQuota(task.PrivateData.TokenId, task.PrivateData.TokenQuotaEventID, task.Quota+delta); err != nil {
+		logger.LogWarn(ctx, common.LogText("failed to adjust rolling quota for task %s: %v", task.TaskID, err))
+	}
 	tokenKey := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
 	if tokenKey == "" {
 		return

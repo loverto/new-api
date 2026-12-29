@@ -25,7 +25,11 @@ import { formatQuotaWithCurrency, getCurrencyDisplay } from '@/lib/currency'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
-import { API_KEY_STATUS } from '../constants'
+import {
+  API_KEY_STATUS,
+  getQuotaWindowLabels,
+  QUOTA_WINDOWS,
+} from '../constants'
 import type { ApiKey } from '../types'
 
 type ApiKeyQuotaCellProps = {
@@ -46,15 +50,38 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
   const percentage = hasProgress
     ? Math.min(100, Math.max(0, (remaining / total) * 100))
     : 0
-  const formattedUsed = formatQuotaWithCurrency(used, { showSymbol: false })
-  const formattedRemaining = formatQuotaWithCurrency(remaining, {
-    showSymbol: false,
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const quotaFormat = { showSymbol: false, locale }
+  const formattedUsed = formatQuotaWithCurrency(used, quotaFormat)
+  const formattedRemaining = formatQuotaWithCurrency(remaining, quotaFormat)
+  const formattedTotal = formatQuotaWithCurrency(total, quotaFormat)
+  const formattedPercentage = new Intl.NumberFormat(locale, {
+    maximumFractionDigits: 1,
+  }).format(percentage)
+  const windowLabels = getQuotaWindowLabels(t)
+  const rollingFormat = {
+    ...quotaFormat,
+    abbreviate: false,
+    digitsLarge: 6,
+    digitsSmall: 6,
+  }
+  const windows = QUOTA_WINDOWS.flatMap((period) => {
+    const limit = props.apiKey.quota_limits?.[period] ?? 0
+    if (limit <= 0) return []
+    const usage = props.apiKey.quota_usage?.[period] ?? 0
+    const usedAmount = formatQuotaWithCurrency(usage, rollingFormat)
+    const limitAmount = formatQuotaWithCurrency(limit, rollingFormat)
+    const label = windowLabels[period]
+    return [
+      {
+        period,
+        label,
+        value: `${usedAmount} / ${limitAmount}`,
+        accessibleLabel: `${label}: ${t('Used')} ${usedAmount}; ${t('Limit')} ${limitAmount}`,
+        exhausted: usage >= limit,
+      },
+    ]
   })
-  const formattedTotal = formatQuotaWithCurrency(total, { showSymbol: false })
-  const formattedPercentage = new Intl.NumberFormat(
-    toIntlLocale(i18n.resolvedLanguage || i18n.language),
-    { maximumFractionDigits: 1 }
-  ).format(percentage)
   const isInactive =
     props.apiKey.status !== API_KEY_STATUS.ENABLED ||
     remaining <= 0 ||
@@ -68,9 +95,12 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
   const remainingDescription = hasProgress
     ? `${t('Remaining')} ${formattedRemaining}; ${t('Remaining percentage')} ${formattedPercentage}%`
     : `${t('Remaining')} ${formattedRemaining}`
-  const triggerLabel = props.apiKey.unlimited_quota
-    ? `${t('Unlimited')}; ${usageDescription}`
-    : `${remainingDescription}; ${usageDescription}`
+  const unlimitedLabel = windows.length ? t('No total limit') : t('Unlimited')
+  const triggerLabel = [
+    props.apiKey.unlimited_quota ? unlimitedLabel : remainingDescription,
+    usageDescription,
+    ...windows.map((entry) => entry.accessibleLabel),
+  ].join('; ')
 
   const details = []
   if (!props.apiKey.unlimited_quota) {
@@ -86,6 +116,23 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
       value: `${formattedPercentage}%`,
     })
   }
+  details.push(...windows)
+  let description = t(
+    'Total = used + remaining. It is not an initial allocation or a periodic budget; changing the remaining quota changes the total and percentage.'
+  )
+  if (props.apiKey.unlimited_quota) {
+    description = windows.length
+      ? t('Rolling limits still apply when the total quota is unlimited.')
+      : t(
+          'This API key has no quota limit. Requests still require available wallet or subscription quota.'
+        )
+  }
+  if (windows.length) {
+    const usageNote = t(
+      'Rolling windows show used / limit. Usage includes reserved quota.'
+    )
+    description += ` ${usageNote}`
+  }
 
   return (
     <QuotaDetailsPopover
@@ -96,18 +143,11 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
           : triggerLabel
       }
       details={details}
-      description={
-        props.apiKey.unlimited_quota
-          ? t(
-              'This API key has no quota limit. Requests still require available wallet or subscription quota.'
-            )
-          : t(
-              'Total = used + remaining. It is not an initial allocation or a periodic budget; changing the remaining quota changes the total and percentage.'
-            )
-      }
-      className={
-        props.variant === 'card' ? 'space-y-2.5' : 'max-w-45 space-y-1.5'
-      }
+      description={description}
+      className={cn(
+        props.variant === 'card' ? 'space-y-2.5' : 'max-w-45 space-y-1.5',
+        props.variant !== 'card' && windows.length > 0 && 'max-w-56'
+      )}
       triggerClassName={props.variant === 'card' ? 'py-0' : undefined}
       afterTrigger={
         !props.apiKey.unlimited_quota && (
@@ -152,7 +192,7 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
               'text-muted-foreground'
           )}
         >
-          {props.apiKey.unlimited_quota ? t('Unlimited') : formattedRemaining}
+          {props.apiKey.unlimited_quota ? unlimitedLabel : formattedRemaining}
         </span>
         {props.variant === 'card' && (
           <span className='text-muted-foreground'>{t('Used amount')}</span>
@@ -165,6 +205,24 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
         >
           {formattedUsed}
         </span>
+        {windows.map((entry) => (
+          <span
+            key={entry.period}
+            className='col-span-2 flex min-w-0 items-baseline justify-between gap-2 text-xs'
+          >
+            <span className='text-muted-foreground shrink-0'>
+              {entry.label}
+            </span>
+            <span
+              className={cn(
+                'min-w-0 truncate tabular-nums',
+                entry.exhausted && 'text-destructive'
+              )}
+            >
+              {entry.value}
+            </span>
+          </span>
+        ))}
       </span>
     </QuotaDetailsPopover>
   )

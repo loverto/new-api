@@ -212,6 +212,85 @@ it('shows unlimited with cumulative usage and explains it on demand', async () =
   )
 })
 
+it('shows only active rolling windows and their usage alongside unlimited total quota', async () => {
+  renderQuota(
+    apiKeySchema.parse({
+      ...key,
+      unlimited_quota: true,
+      quota_limits: { '5h': 500_000, '24h': 0, '7d': 5_000_000, '30d': 1 },
+      quota_usage: { '5h': 625_000, '24h': 900_000, '7d': 750_000 },
+    })
+  )
+  const button = screen.getByRole('button', {
+    name: /Last 5 hours.*Used 1\.25.*Limit 1/,
+  })
+  expect(within(button).getByText('No total limit')).toBeVisible()
+  expect(within(button).getByText('1.25 / 1')).toHaveClass('text-destructive')
+  expect(within(button).getByText('1.5 / 10')).toBeVisible()
+  expect(within(button).getByText('0 / 0.000002')).toBeVisible()
+  expect(within(button).queryByText('Last 24 hours')).not.toBeInTheDocument()
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+  await userEvent.click(button)
+  const detail = await screen.findByRole('dialog')
+  expect(within(detail).getByText('Last 7 days')).toBeVisible()
+  expect(within(detail).getByText('1.5 / 10')).toBeVisible()
+  expect(detail).toHaveTextContent(/used \/ limit.*reserved quota/)
+  expect(detail).not.toHaveTextContent('This API key has no quota limit')
+})
+
+it('keeps the overall progress and shows zero usage for an unreported rolling window on mobile', async () => {
+  const user = userEvent.setup()
+  render(
+    <I18nextProvider i18n={i18n}>
+      <ApiKeyQuotaCell
+        apiKey={{ ...key, quota_limits: { '24h': 123_456_789_000_000 } }}
+        now={now}
+        variant='card'
+      />
+    </I18nextProvider>
+  )
+  const button = screen.getByRole('button', { name: /Last 24 hours/ })
+  expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '40')
+  expect(within(button).getByText('0 / 246,913,578')).toHaveClass('truncate')
+  act(() => button.focus())
+  await user.keyboard('{Enter}')
+  const detail = await screen.findByRole('dialog')
+  expect(within(detail).getByText('0 / 246,913,578')).toBeVisible()
+  expect(within(detail).getByText('200')).toBeVisible()
+})
+
+it('updates rolling amounts as the interface language changes and handles an invalid locale', async () => {
+  const language = createInstance()
+  await language.init({
+    lng: 'en',
+    fallbackLng: false,
+    resources: {},
+    initAsync: false,
+  })
+  render(
+    <I18nextProvider i18n={language}>
+      <ApiKeyQuotaCell
+        apiKey={{
+          ...key,
+          quota_limits: { '5h': 750_000 },
+          quota_usage: { '5h': 125_000 },
+        }}
+        now={now}
+      />
+    </I18nextProvider>
+  )
+  const button = screen.getByRole('button')
+  for (const code of ['zhCN', 'zhTW', 'en', 'fr', 'ja', 'ru', 'vi', 'bad!']) {
+    await act(async () => {
+      await language.changeLanguage(code)
+    })
+    const expected = ['fr', 'ru', 'vi'].includes(code)
+      ? '0,25 / 1,5'
+      : '0.25 / 1.5'
+    expect(within(button).getByText(expected)).toBeVisible()
+  }
+})
+
 it('keeps small custom-currency amounts exact and shows full values in the detail', async () => {
   useSystemConfigStore.getState().setConfig({
     currency: {

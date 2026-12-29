@@ -16,7 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { type StatusBadgeProps } from '@/components/status-badge'
+import type { TFunction } from 'i18next'
+
+import type { StatusBadgeProps } from '@/components/status-badge'
+
+export const QUOTA_WINDOWS = ['5h', '24h', '7d', '30d'] as const
+
+export function getQuotaWindowLabels(
+  t: TFunction
+): Record<(typeof QUOTA_WINDOWS)[number], string> {
+  return {
+    '5h': t('Last 5 hours'),
+    '24h': t('Last 24 hours'),
+    '7d': t('Last 7 days'),
+    '30d': t('Last 30 days'),
+  }
+}
 
 // ============================================================================
 // API Key Status Configuration
