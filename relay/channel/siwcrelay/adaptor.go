@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
@@ -126,21 +127,87 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io
 	}
 }
 
-// SIWC sometimes omits Content-Type on successful Responses streams.
-// Check the SSE prefix without consuming any bytes or losing the original Close.
+// Some successful SIWC streams omit Content-Type or are labelled text/plain.
+// Keep the missing-header heuristic, but require a Responses event for plain text.
 func normalizeEventStream(resp *http.Response) {
-	if resp.Header.Get("Content-Type") != "" {
+	if resp == nil || resp.Body == nil || len(resp.Header.Values("Content-Type")) > 1 {
 		return
 	}
-	reader := bufio.NewReader(resp.Body)
+	contentType := resp.Header.Get("Content-Type")
+	size := 4096
+	if contentType != "" {
+		mediaType, params, err := mime.ParseMediaType(contentType)
+		if resp.StatusCode != http.StatusOK || err != nil || mediaType != "text/plain" {
+			return
+		}
+		if charset := params["charset"]; charset != "" && !strings.EqualFold(charset, "utf-8") {
+			return
+		}
+		size = 64 << 10
+	}
+	reader := bufio.NewReaderSize(resp.Body, size)
 	resp.Body = struct {
 		io.Reader
 		io.Closer
 	}{reader, resp.Body}
+	if contentType != "" {
+		if hasPlainResponsesEvent(reader) {
+			resp.Header.Set("Content-Type", "text/event-stream")
+		}
+		return
+	}
 	prefix, _ := reader.Peek(6)
 	if bytes.HasPrefix(prefix, []byte("event:")) || bytes.HasPrefix(prefix, []byte("data:")) || bytes.HasPrefix(prefix, []byte(":")) {
+		if resp.Header == nil {
+			resp.Header = make(http.Header)
+		}
 		resp.Header.Set("Content-Type", "text/event-stream")
 	}
+}
+
+// Peek only through the first data line, never a full response. A comment,
+// event name or arbitrary "data:" text alone is not evidence of a Responses SSE.
+func hasPlainResponsesEvent(reader *bufio.Reader) bool {
+	var name string
+	for start, end := 0, 0; end < reader.Size(); {
+		if _, err := reader.Peek(end + 1); err != nil {
+			return false
+		}
+		b, _ := reader.Peek(reader.Buffered())
+		n := bytes.IndexByte(b[end:], '\n')
+		if n < 0 {
+			end = len(b)
+			continue
+		}
+		end += n + 1
+		line := bytes.TrimSuffix(b[start:end-1], []byte("\r"))
+		start = end
+		switch {
+		case len(line) == 0:
+			name = ""
+		case line[0] == ':', bytes.HasPrefix(line, []byte("id:")), bytes.HasPrefix(line, []byte("retry:")):
+			continue
+		case bytes.HasPrefix(line, []byte("event:")):
+			name = strings.TrimSpace(string(line[len("event:"):]))
+		case bytes.HasPrefix(line, []byte("data:")):
+			var event struct {
+				Type string `json:"type"`
+			}
+			if common.Unmarshal(line[len("data:"):], &event) != nil || (name != "" && name != event.Type) {
+				return false
+			}
+			switch event.Type {
+			case "response.created", "response.in_progress", "response.output_item.added",
+				"response.output_text.delta", "response.completed", "response.incomplete",
+				"response.failed", "response.error", "error":
+				return true
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func bufferResponse(resp *http.Response) (*http.Response, error) {

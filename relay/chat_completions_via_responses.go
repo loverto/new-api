@@ -156,7 +156,9 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 			}
 		}
 	}
-	if finalizer, ok := adaptor.(channel.ResponsesRequestFinalizer); ok {
+	// Before SIWC this Chat conversion path did not finalize other channels.
+	// Leave the separate native Responses path (including DeepSeek) unchanged.
+	if finalizer, ok := adaptor.(channel.ResponsesRequestFinalizer); ok && info.ChannelType == constant.ChannelTypeSIWC {
 		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
 		if err != nil {
 			return nil, newConvertRequestFailedError(c, info, err)

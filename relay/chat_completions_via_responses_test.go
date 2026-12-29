@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -10,7 +11,10 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/siwcrelay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -21,6 +25,73 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Use the actual converters and finalizers, stopping before the transport.
+type chatResponsesCapture struct {
+	channel.Adaptor
+	channel.ResponsesRequestFinalizer
+	body []byte
+}
+
+func (a *chatResponsesCapture) DoRequest(_ *gin.Context, _ *relaycommon.RelayInfo, body io.Reader) (any, error) {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	a.body = data
+	return nil, errors.New("stop after request capture")
+}
+
+func TestChatResponsesFinalizesSIWCOnly(t *testing.T) {
+	for _, tc := range []struct {
+		model       string
+		channelType int
+		adaptor     channel.Adaptor
+	}{
+		{"deepseek-flash", constant.ChannelTypeDeepSeek, &deepseek.Adaptor{}},
+		{"gpt-test", constant.ChannelTypeSIWC, &siwcrelay.Adaptor{}},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: tc.model,
+				RelayMode:       relayconstant.RelayModeChatCompletions,
+				RequestURLPath:  "/v1/chat/completions",
+				RelayFormat:     relaytypes.RelayFormatOpenAI,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:       tc.channelType,
+					UpstreamModelName: tc.model,
+				},
+			}
+			var request dto.OpenAIResponsesRequest
+			require.NoError(t, common.UnmarshalJsonStr(`{"reasoning":{"effort":"high"},"input":[{"type":"function_call","call_id":"c1","name":"fixture","arguments":"{}"}]}`, &request))
+			request.Model = tc.model
+			finalizer, ok := tc.adaptor.(channel.ResponsesRequestFinalizer)
+			require.True(t, ok)
+			capture := &chatResponsesCapture{Adaptor: tc.adaptor, ResponsesRequestFinalizer: finalizer}
+			_, apiErr := relayResponsesRequest(c, info, capture, &request, true)
+			require.NotNil(t, apiErr)
+			require.NotEmpty(t, capture.body)
+			var sent struct {
+				Input []struct {
+					Type string `json:"type"`
+				} `json:"input"`
+				Stream *bool `json:"stream"`
+				Store  *bool `json:"store"`
+			}
+			require.NoError(t, common.Unmarshal(capture.body, &sent))
+			require.Len(t, sent.Input, 1, "Chat conversion must not insert DeepSeek reasoning items")
+			assert.Equal(t, "function_call", sent.Input[0].Type)
+			if tc.channelType == constant.ChannelTypeSIWC {
+				require.NotNil(t, sent.Stream)
+				require.NotNil(t, sent.Store)
+				assert.True(t, *sent.Stream)
+				assert.False(t, *sent.Store)
+			}
+		})
+	}
+}
 
 func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	type capturedRequest struct {
