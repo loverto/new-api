@@ -81,6 +81,13 @@ type TokenCountMeta struct {
 	estimatePromptTokens int
 }
 
+// LegacyBillingEstimate keeps the unrounded input for a rolling key's group
+// retries. A zero initial group price cannot be divided back into this value.
+type LegacyBillingEstimate struct {
+	GroupRatio float64
+	Base       float64 // scaled input tokens, or quota per call before ratios
+}
+
 type RelayInfo struct {
 	TokenId           int
 	TokenKey          string
@@ -179,7 +186,8 @@ type RelayInfo struct {
 	// RequestPluginRecord, which every attempt keeps.
 	requestPluginIngressRecord int
 
-	PriceData hosttypes.PriceData
+	PriceData             hosttypes.PriceData
+	LegacyBillingEstimate *LegacyBillingEstimate
 
 	// QuotaClamp is set (non-nil) when a quota conversion saturated at the
 	// supported single-request bound (or NaN fallback) while computing this request's charge.

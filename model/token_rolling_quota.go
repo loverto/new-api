@@ -195,6 +195,16 @@ func ReserveRollingQuota(tokenID int, eventID int64, amount int) (int64, error) 
 // more than its estimate. A refund cancels the original debit, never a newer
 // request in another window. Repeating a settlement cannot add another charge.
 func SetRollingQuota(tokenID int, eventID int64, amount int) error {
+	return setRollingQuota(tokenID, eventID, amount, false)
+}
+
+// ZeroPendingTaskQuota keeps the original time and event ID when a submitted
+// task currently costs zero but can still be repriced by its completion.
+func ZeroPendingTaskQuota(tokenID int, eventID int64) error {
+	return setRollingQuota(tokenID, eventID, 0, true)
+}
+
+func setRollingQuota(tokenID int, eventID int64, amount int, keepZero bool) error {
 	if eventID == 0 {
 		return nil
 	}
@@ -202,7 +212,7 @@ func SetRollingQuota(tokenID int, eventID int64, amount int) error {
 		return errors.New("invalid rolling quota settlement")
 	}
 	q := DB.Where("id = ? AND token_id = ?", eventID, tokenID)
-	if amount == 0 {
+	if amount == 0 && !keepZero {
 		return q.Delete(&TokenQuotaEvent{}).Error
 	}
 	return q.Model(&TokenQuotaEvent{}).Update("amount", amount).Error

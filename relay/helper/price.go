@@ -79,6 +79,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	}
 
 	var preConsumedQuota int
+	var preConsumedTokens float64
 	var modelRatio float64
 	var completionRatio float64
 	var cacheRatio float64
@@ -95,7 +96,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		if err != nil {
 			return hosttypes.PriceData{}, err
 		}
-		preConsumedTokens := float64(promptTokens) * preConsumeMultiplier
+		preConsumedTokens = float64(promptTokens) * preConsumeMultiplier
 		var success bool
 		var matchName string
 		modelRatio, success, matchName = ratio_setting.GetModelRatio(billingModelName)
@@ -202,6 +203,16 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		priceData.QuotaToPreConsume = quota
 	}
 
+	// Images have their own per-attempt quantity check after channel overrides.
+	// Remember paid models even when the first group or input estimate is zero.
+	info.LegacyBillingEstimate = nil
+	if _, image := info.Request.(*dto.ImageRequest); info.TokenRollingQuota && !image && (modelRatio > 0 || usePrice && modelPrice > 0) {
+		base := preConsumedTokens
+		if usePrice {
+			base = modelPrice * common.QuotaPerUnit
+		}
+		info.LegacyBillingEstimate = &relaycommon.LegacyBillingEstimate{GroupRatio: groupRatioInfo.GroupRatio, Base: base}
+	}
 	if common.DebugEnabled {
 		logger.LogDebug(c, "model_price_helper result: %s", priceData.ToSetting())
 	}

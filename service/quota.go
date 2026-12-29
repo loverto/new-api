@@ -130,12 +130,6 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	quota, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
 
-	if session, ok := relayInfo.Billing.(*BillingSession); ok && relayInfo.TokenRollingQuota {
-		if err := session.reserveRealtime(quota); err != nil {
-			return 0, err
-		}
-		return quota, nil
-	}
 	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
 	if err != nil {
 		return 0, err
@@ -160,26 +154,59 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	return quota, nil
 }
 
-func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
-	usage *dto.RealtimeUsage, extraContent []*common.Message) {
+// ReserveRealtimeUsage prices the running aggregate exactly as the closing
+// settlement does, not as a sum of separately rounded or tiered responses.
+func ReserveRealtimeUsage(info *relaycommon.RelayInfo, total *dto.RealtimeUsage) (int, error) {
+	session, ok := info.Billing.(*BillingSession)
+	if !ok {
+		return 0, errors.New("missing realtime billing session")
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	quota, _ := realtimeUsageQuota(info, info.GetUpstreamModelName(), total)
+	if quota < 0 || quota > common.MaxQuota {
+		return 0, errors.New("realtime quota exceeds the per-request range")
+	}
+	if err := session.reserveLocked(quota, true); err != nil {
+		return 0, err
+	}
+	delta := max(0, quota-session.realtimeUsage)
+	session.realtimeUsage = quota
+	return delta, nil
+}
 
-	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, billingexpr.TokenParams{
+func realtimeUsageQuota(relayInfo *relaycommon.RelayInfo, modelName string, usage *dto.RealtimeUsage) (int, *billingexpr.TieredResult) {
+	tieredOk, tieredQuota, tieredResult := TryTieredSettle(relayInfo, billingexpr.TokenParams{
 		P:   float64(usage.InputTokens),
 		C:   float64(usage.OutputTokens),
 		Len: float64(usage.InputTokens),
 	})
-	if tieredOk {
-		tieredResult = tieredRes
+	quotaInfo := QuotaInfo{
+		InputDetails: TokenDetails{
+			TextTokens:  usage.InputTokenDetails.TextTokens,
+			AudioTokens: usage.InputTokenDetails.AudioTokens,
+		},
+		OutputDetails: TokenDetails{
+			TextTokens:  usage.OutputTokenDetails.TextTokens,
+			AudioTokens: usage.OutputTokenDetails.AudioTokens,
+		},
+		ModelName:  modelName,
+		UsePrice:   relayInfo.PriceData.UsePrice,
+		ModelRatio: relayInfo.PriceData.ModelRatio,
+		GroupRatio: relayInfo.PriceData.GroupRatioInfo.GroupRatio,
 	}
+	quota, clamp := calculateAudioQuota(quotaInfo)
+	noteQuotaClamp(relayInfo, clamp)
+	if tieredOk {
+		return tieredQuota, tieredResult
+	}
+	return quota, nil
+}
 
+func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
+	usage *dto.RealtimeUsage, extraContent []*common.Message) {
+	quota, tieredResult := realtimeUsageQuota(relayInfo, modelName, usage)
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
-	textInputTokens := usage.InputTokenDetails.TextTokens
-	textOutTokens := usage.OutputTokenDetails.TextTokens
-
-	audioInputTokens := usage.InputTokenDetails.AudioTokens
-	audioOutTokens := usage.OutputTokenDetails.AudioTokens
-
 	tokenName := ctx.GetString("token_name")
 	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
 	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(relayInfo.OriginModelName))
@@ -189,28 +216,6 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
 	modelPrice := relayInfo.PriceData.ModelPrice
 	usePrice := relayInfo.PriceData.UsePrice
-
-	quotaInfo := QuotaInfo{
-		InputDetails: TokenDetails{
-			TextTokens:  textInputTokens,
-			AudioTokens: audioInputTokens,
-		},
-		OutputDetails: TokenDetails{
-			TextTokens:  textOutTokens,
-			AudioTokens: audioOutTokens,
-		},
-		ModelName:  modelName,
-		UsePrice:   usePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: groupRatio,
-	}
-
-	quota, clamp := calculateAudioQuota(quotaInfo)
-	noteQuotaClamp(relayInfo, clamp)
-	if tieredOk {
-		quota = tieredQuota
-	}
-
 	totalTokens := usage.TotalTokens
 	var logContent []*common.Message
 	if !usePrice {

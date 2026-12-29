@@ -71,7 +71,11 @@ func PrepareImageBillingForRequest(c *gin.Context, info *relaycommon.RelayInfo, 
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	info.PriceData.QuotaToPreConsume = quota
-	if quota == 0 && info.Billing == nil {
+	// A paid image retry after a free group can still have a zero input
+	// estimate. It needs admission before the upstream supplies actual usage.
+	paidRetry := info.TokenRollingQuota && info.PriceData.GroupRatioInfo.GroupRatio > 0 &&
+		(info.PriceData.ModelRatio > 0 || info.PriceData.UsePrice && info.PriceData.ModelPrice > 0)
+	if quota == 0 && info.Billing == nil && !paidRetry {
 		return nil
 	}
 	info.PriceData.FreeModel = false

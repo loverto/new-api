@@ -11,15 +11,20 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -186,6 +191,112 @@ export function parseTaskResult() { return {}; }
 	assert.Equal(t, http.StatusOK, unresolvable.Code)
 	assert.Contains(t, unresolvable.Body.String(), `"success":false`)
 	assert.Contains(t, unresolvable.Body.String(), "no task plugin usage schema")
+}
+
+func TestTokenRollingQuotaGroupRetry(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db := modelManagementDB(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.TokenQuotaEvent{}))
+	previousGroups := ratio_setting.GroupRatio2JSONString()
+	previousQuota := *operation_setting.GetQuotaSetting()
+	unit, batch, count := common.QuotaPerUnit, common.BatchUpdateEnabled, constant.CountToken
+	t.Cleanup(func() {
+		common.QuotaPerUnit, common.BatchUpdateEnabled, constant.CountToken = unit, batch, count
+		*operation_setting.GetQuotaSetting() = previousQuota
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups))
+	})
+	common.QuotaPerUnit, common.BatchUpdateEnabled, constant.CountToken = 1000, false, false
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"free":0,"paid":1,"double":2,"triple":3,"overflow":1e20}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"rolling-input":2,"rolling-free":0}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"rolling-call":0.01}`))
+	user := model.User{Username: "rolling-retry", Quota: 1000, Group: "default"}
+	require.NoError(t, db.Create(&user).Error)
+	key := model.Token{UserId: user.Id, Key: "fixture-rolling-retry", UnlimitedQuota: true}
+	require.NoError(t, key.SetQuotaLimits(model.TokenQuotaLimits{FiveHours: 60}))
+	require.NoError(t, db.Create(&key).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	request := func(name string) *relaycommon.RelayInfo {
+		ctx.Set("auto_group", "free")
+		return &relaycommon.RelayInfo{
+			UserId: user.Id, TokenId: key.Id, TokenKey: key.Key, TokenUnlimited: true, TokenRollingQuota: true,
+			OriginModelName: name, UserGroup: user.Group, UsingGroup: "free",
+			UserSetting: dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: common.GetPointer(false)},
+		}
+	}
+	attempt := func(info *relaycommon.RelayInfo, group string) *types.NewAPIError {
+		ctx.Set("auto_group", group)
+		info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(ctx, info)
+		return relay.PrepareAttemptBilling(ctx, info)
+	}
+	usage := func(want int64) {
+		t.Helper()
+		totals, err := model.TokenQuotaUsage([]int{key.Id})
+		require.NoError(t, err)
+		assert.Equal(t, want, totals[key.Id].FiveHours)
+		remaining, err := model.GetUserQuota(user.Id, false)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1000-want, remaining)
+	}
+
+	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
+	for _, name := range []string{"rolling-input", "rolling-call"} {
+		t.Run(name, func(t *testing.T) {
+			info := request(name)
+			operation_setting.GetQuotaSetting().PreConsumeMultiplier = 1.5
+			// Input: 10 * 1.5 * 2. Per-call: 0.01 * 1000 * 3.
+			price, err := helper.ModelPriceHelper(ctx, info, 10, &types.TokenCountMeta{BillingRatios: map[string]float64{"size": 3}})
+			require.NoError(t, err)
+			require.True(t, price.FreeModel)
+			require.Nil(t, relay.PrepareAttemptBilling(ctx, info))
+			require.Nil(t, info.Billing)
+			operation_setting.GetQuotaSetting().PreConsumeMultiplier = 99
+			require.Nil(t, attempt(info, "paid"))
+			require.False(t, info.PriceData.FreeModel)
+			id := info.TokenQuotaEventID
+			require.Positive(t, id)
+			usage(30)
+			require.Nil(t, attempt(info, "double"))
+			require.Equal(t, id, info.TokenQuotaEventID)
+			usage(60)
+			denied := attempt(info, "triple")
+			require.NotNil(t, denied)
+			assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
+			assert.True(t, types.IsSkipRetryError(denied))
+			overflow := attempt(info, "overflow")
+			require.NotNil(t, overflow)
+			assert.Equal(t, http.StatusBadRequest, overflow.StatusCode)
+			usage(60)
+			require.NoError(t, info.Billing.Settle(0))
+			usage(0)
+		})
+	}
+	// An actually free model and an old unconfigured key stay on their
+	// original path; neither should acquire a new paid session on retry.
+	for _, name := range []string{"rolling-free", "rolling-call"} {
+		info := request(name)
+		info.TokenRollingQuota = name == "rolling-free"
+		require.Nil(t, relay.PrepareRequestBilling(ctx, info))
+		require.Nil(t, attempt(info, "paid"))
+		assert.Nil(t, info.Billing)
+	}
+	// With free pre-consume enabled, the wallet session already exists,
+	// yet no event may be created until a paid group is selected.
+	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = true
+	zero := request("rolling-input")
+	require.Nil(t, relay.PrepareRequestBilling(ctx, zero))
+	require.NotNil(t, zero.Billing)
+	require.Zero(t, zero.TokenQuotaEventID)
+	require.Nil(t, attempt(zero, "paid"))
+	require.Positive(t, zero.TokenQuotaEventID)
+	require.NoError(t, zero.Billing.Settle(60))
+	usage(60)
+	another := request("rolling-input")
+	require.Nil(t, relay.PrepareRequestBilling(ctx, another))
+	denied := attempt(another, "paid")
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
+	usage(60)
 }
 
 // Covers configuration persistence, validation, reservation and reconciliation

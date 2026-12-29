@@ -21,6 +21,64 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// Frozen model declarations from v1.0.0-rc.53 (0143253591179419b6a1a374ee8e350018dd6c66).
+// Use the test DB's naming strategy for both revisions, including its unique
+// table prefix. Do not derive the upgrade fixture from the new schema.
+type rc53Token struct {
+	Id                  int            `json:"id"`
+	UserId              int            `json:"user_id" gorm:"index"`
+	Key                 string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
+	Status              int            `json:"status" gorm:"default:1"`
+	Name                string         `json:"name" gorm:"index" `
+	CreatedTime         int64          `json:"created_time" gorm:"bigint"`
+	AccessedTime        int64          `json:"accessed_time" gorm:"bigint"`
+	ExpiredTime         int64          `json:"expired_time" gorm:"bigint;default:-1"`
+	RemainQuota         int            `json:"remain_quota" gorm:"default:0"`
+	UnlimitedQuota      bool           `json:"unlimited_quota"`
+	ModelLimitsEnabled  bool           `json:"model_limits_enabled"`
+	ModelLimits         string         `json:"model_limits" gorm:"type:text"`
+	AllowIps            *string        `json:"allow_ips" gorm:"default:''"`
+	UsedQuota           int            `json:"used_quota" gorm:"default:0"`
+	Group               string         `json:"group" gorm:"default:''"`
+	CrossGroupRetry     bool           `json:"cross_group_retry"`
+	AutoGroups          string         `json:"-" gorm:"type:text"`
+	DeletedAt           gorm.DeletedAt `gorm:"index"`
+	AllowUserQuotaQuery bool           `json:"allow_user_quota_query"`
+	CacheExpiresAt      int64          `json:"-" gorm:"-"`
+	CacheMAC            string         `json:"-" gorm:"-"`
+}
+
+func (rc53Token) TableName(namer schema.Namer) string { return namer.TableName("Token") }
+
+type rc53Midjourney struct {
+	Id               int    `json:"id"`
+	Code             int    `json:"code"`
+	UserId           int    `json:"user_id" gorm:"index"`
+	Action           string `json:"action" gorm:"type:varchar(40);index"`
+	MjId             string `json:"mj_id" gorm:"index"`
+	Prompt           string `json:"prompt"`
+	PromptEn         string `json:"prompt_en"`
+	Description      string `json:"description"`
+	State            string `json:"state"`
+	SubmitTime       int64  `json:"submit_time" gorm:"index"`
+	StartTime        int64  `json:"start_time" gorm:"index"`
+	FinishTime       int64  `json:"finish_time" gorm:"index"`
+	ImageUrl         string `json:"image_url"`
+	VideoUrl         string `json:"video_url"`
+	VideoUrls        string `json:"video_urls"`
+	Status           string `json:"status" gorm:"type:varchar(20);index"`
+	Progress         string `json:"progress" gorm:"type:varchar(30);index"`
+	FailReason       string `json:"fail_reason"`
+	ChannelId        int    `json:"channel_id"`
+	Quota            int    `json:"quota"`
+	Buttons          string `json:"buttons"`
+	Properties       string `json:"properties"`
+	TokenId          int    `json:"-" gorm:"default:0"`
+	BillingChannelId int    `json:"-" gorm:"default:0"`
+}
+
+func (rc53Midjourney) TableName(namer schema.Namer) string { return namer.TableName("Midjourney") }
+
 func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(dialect), func(t *testing.T) {
@@ -67,25 +125,38 @@ func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
 			}
 			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
 
-			// Fresh install, then reproduce the pre-feature schema by removing
-			// exactly the new table and columns on these isolated test tables.
+			// Independently create a fresh schema and a populated rc.53 schema.
 			for range 2 {
 				require.NoError(t, db.AutoMigrate(tables...))
 			}
-			legacy := createReserveTestToken(t, 321)
-			mj := &Midjourney{TokenId: legacy.Id, Quota: 7}
+			require.True(t, db.Migrator().HasColumn(&Token{}, "rolling_limits"))
+			require.True(t, db.Migrator().HasColumn(&Midjourney{}, "token_quota_event_id"))
+			require.True(t, db.Migrator().HasTable(&TokenQuotaEvent{}))
+			require.NoError(t, db.Migrator().DropTable(tables...))
+			require.NoError(t, db.AutoMigrate(&rc53Token{}, &rc53Midjourney{}))
+			require.False(t, db.Migrator().HasColumn(&Token{}, "rolling_limits"))
+			require.False(t, db.Migrator().HasColumn(&Midjourney{}, "token_quota_event_id"))
+			require.False(t, db.Migrator().HasTable(&TokenQuotaEvent{}))
+			legacy := rc53Token{UserId: 1, Key: "fixture-rc53", RemainQuota: 321, UsedQuota: 42, CrossGroupRetry: true}
+			require.NoError(t, db.Create(&legacy).Error)
+			mj := &rc53Midjourney{TokenId: legacy.Id, Quota: 7}
 			require.NoError(t, db.Create(mj).Error)
-			require.NoError(t, db.Migrator().DropTable(&TokenQuotaEvent{}))
-			require.NoError(t, db.Exec("ALTER TABLE "+prefix+"tokens DROP COLUMN rolling_limits").Error)
-			require.NoError(t, db.Exec("ALTER TABLE "+prefix+"midjourneys DROP COLUMN token_quota_event_id").Error)
 			for range 2 {
 				require.NoError(t, db.AutoMigrate(tables...))
 			}
 			saved := getTokenFromDB(t, legacy.Id)
 			assert.Equal(t, legacy.Key, saved.Key)
 			assert.Equal(t, 321, saved.RemainQuota)
+			assert.Equal(t, 42, saved.UsedQuota)
+			assert.True(t, saved.CrossGroupRetry)
 			assert.Empty(t, saved.RollingLimits)
-			require.True(t, db.Migrator().HasIndex(&Token{}, db.NamingStrategy.IndexName(prefix+"tokens", "key")))
+			for _, item := range tables {
+				stmt := &gorm.Statement{DB: db}
+				require.NoError(t, stmt.Parse(item))
+				for _, index := range stmt.Schema.ParseIndexes() {
+					require.True(t, db.Migrator().HasIndex(item, index.Name), "missing index %s", index.Name)
+				}
+			}
 			// This insert must fail. Do not dump even the synthetic key in CI.
 			silent := db.Session(&gorm.Session{Logger: logger.Discard})
 			require.Error(t, silent.Create(&Token{UserId: legacy.UserId, Key: legacy.Key}).Error, "keys must remain unique")
@@ -97,7 +168,7 @@ func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
 			id, err := ReserveRollingQuota(legacy.Id, 0, 1000)
 			require.NoError(t, err)
 			require.Zero(t, id)
-			t.Log("fresh and pre-feature schema: two migrations each, existing quota and key preserved")
+			t.Log("fresh and rc.53 schema: two migrations each, indexes, uniqueness, key, quotas, retry flag and task preserved")
 
 			a := createReserveTestToken(t, 300)
 			b := createReserveTestToken(t, 300)
@@ -167,6 +238,7 @@ func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
 				accepted = append(accepted, result.id)
 			}
 			require.Len(t, accepted, 4)
+			t.Log("concurrent admissions: 4 of 10 at 50 units, 6 denied against a 200-unit limit")
 			require.NoError(t, SetRollingQuota(a.Id, accepted[0], 0))
 			usage, err = TokenQuotaUsage([]int{a.Id, b.Id})
 			require.NoError(t, err)
@@ -187,6 +259,10 @@ func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
 			// Repricing and refunding yesterday's task cannot alter the
 			// newer debits in the shorter windows.
 			require.NoError(t, db.Model(&TokenQuotaEvent{}).Where("id = ?", id).Update("occurred_at", now-rollingDay).Error)
+			require.NoError(t, ZeroPendingTaskQuota(b.Id, id))
+			usage, err = TokenQuotaUsage([]int{b.Id})
+			require.NoError(t, err)
+			assert.Equal(t, TokenQuotaLimits{60, 60, 60, 60}, usage[b.Id])
 			require.NoError(t, SetRollingQuota(b.Id, id, 35))
 			usage, err = TokenQuotaUsage([]int{b.Id})
 			require.NoError(t, err)

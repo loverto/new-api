@@ -55,7 +55,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
 		s.settled = true
-		if actualQuota == 0 {
+		if actualQuota == 0 && s.rollingEvent != 0 && s.relayInfo.TaskRelayInfo == nil {
 			return model.SetRollingQuota(s.relayInfo.TokenId, s.rollingEvent, 0)
 		}
 		return nil
@@ -87,6 +87,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	}
 	s.settled = true
 	if s.rollingEvent != 0 {
+		if actualQuota == 0 && s.relayInfo.TaskRelayInfo != nil {
+			return errors.Join(tokenErr, model.ZeroPendingTaskQuota(s.relayInfo.TokenId, s.rollingEvent))
+		}
 		return errors.Join(tokenErr, model.SetRollingQuota(s.relayInfo.TokenId, s.rollingEvent, actualQuota))
 	}
 	return tokenErr
@@ -181,40 +184,34 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 	return s.reserveLocked(targetQuota, requireAvailableQuota)
 }
 
-// Realtime settles the aggregate once on close. Grow the existing reservation
-// rather than charging each response on top of that final settlement.
-func (s *BillingSession) reserveRealtime(quota int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if quota < 0 || quota > common.MaxQuota-s.realtimeUsage {
-		return errors.New("realtime quota exceeds the per-request range")
-	}
-	total := s.realtimeUsage + quota
-	if err := s.reserveLocked(total, true); err != nil {
-		return err
-	}
-	s.realtimeUsage = total
-	return nil
-}
-
 func (s *BillingSession) reserveLocked(targetQuota int, requireAvailableQuota bool) error {
 	if s.relayInfo != nil {
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
 	}
-	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
+	if s.settled || s.refunded || s.trusted && !requireAvailableQuota {
+		return nil
+	}
+
+	if targetQuota <= s.preConsumedQuota {
+		// A free group may already have opened the wallet or reserved the
+		// subscription minimum. A paid retry needs a rolling hold even if
+		// the new estimate is zero or still covered by that minimum.
+		if s.rollingEvent == 0 && s.relayInfo != nil && s.relayInfo.TokenRollingQuota &&
+			s.relayInfo.PriceData.GroupRatioInfo.GroupRatio > 0 {
+			if err := s.reserveToken(0, targetQuota); err != nil {
+				return err
+			}
+			s.relayInfo.TokenQuotaEventID = s.rollingEvent
+		}
 		return nil
 	}
 
 	delta := targetQuota - s.preConsumedQuota
-	if delta <= 0 {
-		return nil
-	}
-
 	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
 		return err
 	}
-	if err := s.reserveToken(delta); err != nil {
+	if err := s.reserveToken(delta, targetQuota); err != nil {
 		s.rollbackFundingReserve(delta)
 		return err
 	}
@@ -237,6 +234,11 @@ func (s *BillingSession) reserveLocked(targetQuota int, requireAvailableQuota bo
 // 任一步骤失败时原子回滚已完成的步骤。
 func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIError {
 	effectiveQuota := quota
+	if sub, ok := s.funding.(*SubscriptionFunding); ok {
+		// Keep the subscription and lifetime holds in sync with its one-unit
+		// minimum, without mistaking that minimum for a priced request.
+		effectiveQuota = int(sub.amount)
+	}
 
 	// ---- 信任额度旁路 ----
 	if s.shouldTrust(c) {
@@ -248,7 +250,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	}
 
 	// ---- 1) 预扣令牌额度 ----
-	if apiErr := s.reserveToken(effectiveQuota); apiErr != nil {
+	if apiErr := s.reserveToken(effectiveQuota, quota); apiErr != nil {
 		return apiErr
 	}
 	s.tokenConsumed = effectiveQuota
@@ -350,13 +352,13 @@ func (s *BillingSession) cancelRollingQuota() {
 	}
 }
 
-func (s *BillingSession) reserveToken(delta int) *types.NewAPIError {
+func (s *BillingSession) reserveToken(delta, estimate int) *types.NewAPIError {
 	if s.relayInfo.IsPlayground {
 		return nil
 	}
 	// A zero group multiplier is free even with free-model pre-consume
 	// enabled. A zero input estimate in a paid group still needs a hold.
-	freeGroup := delta == 0 && s.relayInfo.PriceData.GroupRatioInfo.GroupRatio == 0
+	freeGroup := estimate == 0 && s.relayInfo.PriceData.GroupRatioInfo.GroupRatio == 0
 	if s.relayInfo.TokenRollingQuota && !freeGroup {
 		// Even a zero estimate may settle to a non-zero charge. The ordinary
 		// free-model path skips billing entirely and creates no reservation.
@@ -501,9 +503,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				amount:    subConsume,
 			},
 		}
-		// 必须传 subConsume 而非 preConsumedQuota，保证 SubscriptionFunding.amount、
-		// preConsume 参数和 FinalPreConsumedQuota 三者一致，避免订阅多扣费。
-		if apiErr := session.preConsume(c, int(subConsume)); apiErr != nil {
+		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr
 		}
 		return session, nil

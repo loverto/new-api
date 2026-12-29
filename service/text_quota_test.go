@@ -129,6 +129,11 @@ func TestTokenRollingQuotaBilling(t *testing.T) {
 	require.NotNil(t, denied)
 	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
 	require.NotNil(t, PreConsumeBilling(c, 0, request(a)), "a paid model with a zero estimate must still be denied")
+	image := request(a)
+	image.Request = &dto.ImageRequest{}
+	denied = PrepareImageBillingForRequest(c, image, 1)
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
 	zero := request(a)
 	zero.PriceData.GroupRatioInfo.GroupRatio = 0
 	require.Nil(t, PreConsumeBilling(c, 0, zero))
@@ -149,6 +154,24 @@ func TestTokenRollingQuotaBilling(t *testing.T) {
 	checkUsage(60, 15)
 	require.True(t, RefundTaskQuota(t.Context(), &reloaded, "cancelled"))
 	checkUsage(35, 15)
+	assert.Equal(t, balance-50, getUserQuota(t, a.UserId))
+	// A task can be submitted at zero and acquire its first cost when it
+	// finishes. Both a zero estimate and a downward adjustment retain its ID.
+	for _, estimate := range []int{0, 10} {
+		pending := request(a)
+		pending.TaskRelayInfo = &relaycommon.TaskRelayInfo{}
+		pending.ForcePreConsume = true
+		require.Nil(t, PreConsumeBilling(c, estimate, pending))
+		job := &model.Task{TaskID: fmt.Sprintf("pending-%d", estimate), UserId: a.UserId, ChannelId: 101,
+			PrivateData: model.TaskPrivateData{TokenId: a.Id, TokenQuotaEventID: pending.TokenQuotaEventID}}
+		require.NoError(t, job.Insert())
+		require.NoError(t, pending.Billing.Settle(0))
+		checkUsage(35, 15)
+		RecalculateTaskQuota(t.Context(), job, 12, common.NewMessage("completion"))
+		checkUsage(47, 15)
+		require.True(t, RefundTaskQuota(t.Context(), job, "cancelled"))
+		checkUsage(35, 15)
+	}
 	assert.Equal(t, balance-50, getUserQuota(t, a.UserId))
 	legacy := request(b)
 	release, err := ReserveMidjourneyRollingQuota(legacy, 10)
@@ -187,18 +210,55 @@ func TestTokenRollingQuotaBilling(t *testing.T) {
 	assert.EqualValues(t, 10, getSubscriptionUsed(t, sub.Id))
 	assert.Equal(t, balance-50, getUserQuota(t, a.UserId))
 
-	// A Realtime connection with two responses uses one reservation. The
-	// final aggregate replaces it, rather than being a third debit.
+	// The subscription's one-unit reservation for a free group is not
+	// rolling usage. A paid retry must check even a zero input estimate.
+	full, err := model.ReserveRollingQuota(a.Id, 0, 65)
+	require.NoError(t, err)
+	minimum := request(a)
+	minimum.UserSetting.BillingPreference = "subscription_only"
+	minimum.RequestId = "synthetic-minimum"
+	minimum.PriceData.GroupRatioInfo.GroupRatio = 0
+	require.Nil(t, PreConsumeBilling(c, 0, minimum))
+	require.Equal(t, 1, minimum.FinalPreConsumedQuota)
+	require.Zero(t, minimum.TokenQuotaEventID)
+	checkUsage(100, 25)
+	minimum.PriceData.GroupRatioInfo.GroupRatio = 1
+	denied = PreConsumeBilling(c, 0, minimum)
+	require.NotNil(t, denied)
+	assert.Equal(t, http.StatusTooManyRequests, denied.StatusCode)
+	require.NoError(t, model.SetRollingQuota(a.Id, full, 0))
+	require.Nil(t, PreConsumeBilling(c, 0, minimum))
+	require.Positive(t, minimum.TokenQuotaEventID)
+	checkUsage(36, 25)
+	require.NoError(t, minimum.Billing.Settle(0))
+	checkUsage(35, 25)
+	assert.EqualValues(t, 10, getSubscriptionUsed(t, sub.Id))
+
+	// Realtime uses one reservation. The second response crosses the
+	// expression's tier, repricing the aggregate rather than each response.
 	rt := request(a)
+	rt.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: 101, UpstreamModelName: "synthetic-realtime"}
+	rt.OriginModelName = rt.UpstreamModelName
+	rt.StartTime = time.Now()
+	rt.TieredBillingSnapshot = makeSnapshot(`len <= 10 ? tier("short", p * 2) : tier("long", p * 4)`, 1, 0, 0)
 	require.Nil(t, PreConsumeBilling(c, 10, rt))
-	session := rt.Billing.(*BillingSession)
-	require.NoError(t, session.reserveRealtime(8))
-	require.NoError(t, session.reserveRealtime(9))
-	checkUsage(52, 25)
-	require.Error(t, session.reserveRealtime(50))
-	require.NoError(t, session.Settle(17))
-	checkUsage(52, 25)
-	assert.Equal(t, balance-67, getUserQuota(t, a.UserId))
+	charge, err := ReserveRealtimeUsage(rt, &dto.RealtimeUsage{InputTokens: 8, TotalTokens: 8})
+	require.NoError(t, err)
+	assert.Equal(t, 8, charge)
+	checkUsage(45, 25)
+	charge, err = ReserveRealtimeUsage(rt, &dto.RealtimeUsage{InputTokens: 17, TotalTokens: 17})
+	require.NoError(t, err)
+	assert.Equal(t, 26, charge)
+	checkUsage(69, 25)
+	final := &dto.RealtimeUsage{InputTokens: 33, TotalTokens: 33}
+	_, err = ReserveRealtimeUsage(rt, final)
+	require.Error(t, err)
+	checkUsage(69, 25)
+	// The last response was already produced. Settle its cost exactly once.
+	PostWssConsumeQuota(c, rt, rt.UpstreamModelName, final, nil)
+	checkUsage(101, 25)
+	assert.Equal(t, balance-116, getUserQuota(t, a.UserId))
+	assert.Equal(t, 101, getTokenUsedQuota(t, a.Id))
 }
 
 // The configured DSNs must point at isolated test databases. Each dialect runs

@@ -299,6 +299,8 @@ func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.R
 	totalUsage.InputTokenDetails.AudioTokens += usage.InputTokenDetails.AudioTokens
 	totalUsage.OutputTokenDetails.TextTokens += usage.OutputTokenDetails.TextTokens
 	totalUsage.OutputTokenDetails.AudioTokens += usage.OutputTokenDetails.AudioTokens
-	// clear usage
+	if info.TokenRollingQuota && info.Billing != nil {
+		return service.ReserveRealtimeUsage(info, totalUsage)
+	}
 	return service.PreWssConsumeQuota(ctx, info, usage)
 }

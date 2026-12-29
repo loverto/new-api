@@ -55,6 +55,37 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
 }
 
+// PrepareAttemptBilling runs after group selection and before submission on
+// HTTP and Responses WebSocket retries. Unconfigured keys retain rc.53 billing.
+func PrepareAttemptBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	estimate := info.LegacyBillingEstimate
+	if estimate == nil || info.TieredBillingSnapshot != nil {
+		return service.PrepareTieredBillingForSelectedGroup(c, info)
+	}
+	price := &info.PriceData
+	ratio := price.GroupRatioInfo.GroupRatio
+	if ratio == 0 || ratio == estimate.GroupRatio {
+		return nil
+	}
+	// Match ModelPriceHelper's truncation and multiplication order. Do not
+	// reload mutable pricing settings or recalculate from the rounded hold.
+	amount := estimate.Base * (price.ModelRatio * ratio)
+	if price.UsePrice {
+		amount = price.ApplyOtherRatiosToFloat(estimate.Base * ratio)
+	}
+	quota, err := common.QuotaFromFloatStrict(amount)
+	if err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if apiErr := service.PreConsumeBilling(c, quota, info); apiErr != nil {
+		return apiErr
+	}
+	estimate.GroupRatio = ratio
+	price.FreeModel = false
+	price.QuotaToPreConsume = quota
+	return nil
+}
+
 // RefundFailedRequestBilling applies the common final-failure policy after all
 // eligible attempts have ended. A settled BillingSession never refunds again.
 func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) *types.NewAPIError {

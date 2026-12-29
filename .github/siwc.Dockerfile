@@ -52,7 +52,7 @@ RUN --network=none set -eo pipefail; \
       ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek \
       | tee /tmp/siwc-tests.log; \
     go test -count=1 -timeout=3m -v ./relay ./model ./middleware ./controller ./service \
-      -run 'RollingQuota|^Test(BillingSession|PreConsumeBilling|TryReserveQuota|RedisBatchReserve|TokenCacheInit|TokenUpdateSynchronously|TokenAllowUserQuotaQuery|GetTokenUsage|GetAllTokensMasks|SearchTokensMasks|GetTokenMasks|UpdateTokenMasks|SetupContextForToken|RefundTaskQuota|MidjourneyRefund|SettleMidjourneyTaskBilling)|^(TestChatResponsesFinalizesSIWCOnly|TestIsResponsesEventStreamContentType|TestSIWCCallbackBindsStateAndClient|TestSIWCConcurrentRefreshPersistsRotation|TestTextRequestViaResponsesConvertsClaudeDirectly|TestTextRequestViaResponsesPreservesFlatCustomTool)$' \
+      -run 'RollingQuota|^Test(BillingSession|PreConsumeBilling|PrepareTieredBillingForSelectedGroup|TryReserveQuota|RedisBatchReserve|TokenCacheInit|TokenUpdateSynchronously|TokenAllowUserQuotaQuery|GetTokenUsage|GetAllTokensMasks|SearchTokensMasks|GetTokenMasks|UpdateTokenMasks|SetupContextForToken|RefundTaskQuota|MidjourneyRefund|SettleMidjourneyTaskBilling)|^(TestTryTieredSettleUsesFinalGroupAfterRetry|TestImageRequestReservesFinalQuantityBeforeUpstream|TestChatResponsesFinalizesSIWCOnly|TestIsResponsesEventStreamContentType|TestSIWCCallbackBindsStateAndClient|TestSIWCConcurrentRefreshPersistsRotation|TestTextRequestViaResponsesConvertsClaudeDirectly|TestTextRequestViaResponsesPreservesFlatCustomTool)$' \
       | tee -a /tmp/siwc-tests.log; \
     for test in TestBufferSIWCResponses TestNormalizeEventStream TestAggregateResponses \
         TestResponsesReasoningReplay TestIsResponsesEventStreamContentType \
@@ -60,7 +60,9 @@ RUN --network=none set -eo pipefail; \
         TestSIWCConcurrentRefreshPersistsRotation TestTextRequestViaResponsesConvertsClaudeDirectly \
         TestTextRequestViaResponsesPreservesFlatCustomTool TestTokenRollingQuotaDatabaseMatrix \
         TestTokenRollingQuotaDatabaseMatrix/sqlite TestTokenRollingQuotaCache TestTokenRollingQuotaContext \
-        TestTokenRollingQuotaAPI TestTokenRollingQuotaBilling; do \
+        TestTokenRollingQuotaAPI TestTokenRollingQuotaBilling TestTokenRollingQuotaGroupRetry \
+        TestTokenRollingQuotaGroupRetry/rolling-input TestTokenRollingQuotaGroupRetry/rolling-call \
+        TestTryTieredSettleUsesFinalGroupAfterRetry TestImageRequestReservesFinalQuantityBeforeUpstream; do \
       grep -q "^[[:space:]]*--- PASS: ${test} " /tmp/siwc-tests.log \
         || { echo "Missing PASS: ${test}" >&2; exit 1; }; \
     done
