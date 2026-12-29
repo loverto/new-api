@@ -152,7 +152,11 @@ def stream(endpoint, key, label, expected):
     if label == "refund":
         check(code == 400, f"refund status {code}")
         return
-    check(code == 200, f"{label} returned HTTP {code}")
+    if code != 200:
+        kind = json.loads(content).get("error", {}).get("code")
+        if not isinstance(kind, str) or not re.fullmatch("[a-z_]{1,48}", kind):
+            kind = "other"
+        raise RuntimeError(f"{label} HTTP {code} ({kind}), fixture calls: {len(CALLS)}")
     events = [json.loads(x[5:]) for x in content.splitlines() if x.startswith(b"data: {")]
     check([e.get("delta") for e in events if e.get("type") == "response.output_text.delta"]
           == ["first", "last"], f"bad deltas on {label}")
@@ -269,6 +273,13 @@ def rehearse(tmp, server):
                                            remain_quota=5000000, unlimited_quota=False))
     item = api(admin, "/api/token/?p=0&page_size=20", session)["items"][0]
     key = api(admin, f"/api/token/{item['id']}/key", session, {})["key"]
+    # With Redis the channel list is cached. AddChannel commits and queues a
+    # sync_channels revision; it does not synchronously refresh this list.
+    fixture_revision = sql("SELECT max(id) FROM system_tasks WHERE type='sync_channels'")
+    check(fixture_revision.isdigit(), "channel revision not queued")
+    eventually(lambda: sql("SELECT info::jsonb #>> '{sync,channels,revision}' FROM system_instances "
+                           "WHERE node_name='baseline'") == fixture_revision, "channel sync")
+    print("PASS channel cache reached the fixture revision before sending traffic")
 
     def balances(db="fixture"):
         return tuple(map(int, sql("SELECT u.quota,u.used_quota,t.remain_quota,t.used_quota "
