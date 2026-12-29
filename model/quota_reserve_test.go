@@ -17,6 +17,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
 )
 
@@ -85,7 +86,9 @@ func TestTokenRollingQuotaDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 321, saved.RemainQuota)
 			assert.Empty(t, saved.RollingLimits)
 			require.True(t, db.Migrator().HasIndex(&Token{}, db.NamingStrategy.IndexName(prefix+"tokens", "key")))
-			require.Error(t, db.Create(&Token{UserId: legacy.UserId, Key: legacy.Key}).Error, "keys must remain unique")
+			// This insert must fail. Do not dump even the synthetic key in CI.
+			silent := db.Session(&gorm.Session{Logger: logger.Discard})
+			require.Error(t, silent.Create(&Token{UserId: legacy.UserId, Key: legacy.Key}).Error, "keys must remain unique")
 			var oldTask Midjourney
 			require.NoError(t, db.First(&oldTask, mj.Id).Error)
 			assert.Equal(t, 7, oldTask.Quota)

@@ -84,7 +84,9 @@ jobs:
           done
 
           log="$RUNNER_TEMP/rolling-quota.log"
-          docker run --rm --pull=never --network quota-net --read-only --tmpfs /tmp --cap-drop ALL \
+          # Only the model-test image's unprivileged UID may create SQLite/WAL files here.
+          docker run --rm --pull=never --network quota-net --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=0700,uid=65534,gid=65534 \
             -e "TEST_MYSQL_DSN=quota:${mysql_pw}@tcp(quota-mysql:3306)/quota_test?charset=utf8mb4&parseTime=true" \
             -e "TEST_POSTGRES_DSN=postgres://quota:${pg_pw}@quota-postgres:5432/quota_test?sslmode=disable" \
             "siwc-model-test:${GITHUB_SHA}" -test.run '^TestTokenRollingQuotaDatabaseMatrix$' \
