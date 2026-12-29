@@ -1,0 +1,43 @@
+name: SIWC cutover rehearsal
+
+on:
+  push:
+    branches: [siwc/rc53-compat]
+    paths:
+      - .github/workflows/siwc-rehearsal.yml
+      - .github/rehearsal/**
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rehearse:
+    if: github.repository == 'loverto/new-api' && github.ref == 'refs/heads/siwc/rc53-compat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Verify the original amd64 release artifact, not a rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=new-api-siwc-linux-amd64-289f831ac30d.tar.gz
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18123842711/zip" > release.zip 2>download.err ||
+            { echo 'Original artifact unavailable'; exit 1; }
+          echo 'fd10240f4d2a90d855652f3f155c59330f0155c32801a34b57091529e9aa67ed  release.zip' | sha256sum -c
+          unzip -p release.zip "$archive" > "$archive"
+          echo "604e16daa8557af71f3efdea6936743355c6ddc9a90b91c9bc11e3f48829a8d1  $archive" | sha256sum -c
+          docker load -i "$archive"
+          candidate=new-api-siwc:v1.0.0-rc.53-siwc.289f831ac30d-amd64
+          test "$(docker image inspect --format '{{.Id}}' "$candidate")" = sha256:7c0d3b8801630427b804eeada7c9a288c3478d3e81e28488cb94be4d0596a8f0
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate")" = 289f831ac30d00fa6b30a068de8fb403ba813815
+      - name: Exercise both routes and rollback with synthetic traffic only
+        env:
+          FIXTURE_RUNNER: ${{ runner.environment }}
+        run: python3 -I -B -u .github/rehearsal/cutover.py
