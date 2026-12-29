@@ -1,0 +1,59 @@
+# Fork CI only. No registry login, production configuration, or service startup.
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
+FROM node:24.10.0-bookworm-slim@sha256:b8d2197aff9129d16c801a3e3e1b2a873c4946480f5a310f38056df2268c38d9 AS web
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+WORKDIR /build/web
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile --ignore-scripts
+COPY web/ ./
+ENV CI=true DISABLE_ESLINT_PLUGIN=true
+RUN --network=none test "$(bun --version)" = 1.4.4 \
+    && test "$(node --version)" = "v$(cat .node-version)" \
+    && bun check -b
+RUN --network=none node node_modules/vitest/vitest.mjs run --maxWorkers=2 \
+    src/features/channels/components/__tests__/siwc-credential-panel.test.tsx \
+    src/features/channels/lib/__tests__/new-api-channel.test.ts
+ARG APP_VERSION
+RUN --network=none VITE_REACT_APP_VERSION="${APP_VERSION}" bun run build \
+    && test -s dist/index.html \
+    && test -n "$(find dist -type f -name '*.js' -print -quit)"
+
+FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS backend
+ENV GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 GOEXPERIMENT=greenteagc GOFLAGS=-mod=readonly
+WORKDIR /build
+COPY . .
+RUN go mod download
+COPY --from=web /build/web/dist ./web/dist
+RUN go list -deps -test . ./relay ./service ./controller \
+    ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek >/dev/null
+ENV GOPROXY=off
+RUN --network=none go mod verify
+RUN --network=none set -eo pipefail; \
+    go test -count=1 -timeout=3m -v \
+      ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek \
+      | tee /tmp/siwc-tests.log; \
+    go test -count=1 -timeout=3m -v ./relay ./controller ./service \
+      -run '^(TestChatResponsesFinalizesSIWCOnly|TestIsResponsesEventStreamContentType|TestSIWCCallbackBindsStateAndClient|TestSIWCConcurrentRefreshPersistsRotation|TestTextRequestViaResponsesConvertsClaudeDirectly|TestTextRequestViaResponsesPreservesFlatCustomTool)$' \
+      | tee -a /tmp/siwc-tests.log; \
+    for test in TestBufferSIWCResponses TestNormalizeEventStream TestAggregateResponses \
+        TestResponsesReasoningReplay TestIsResponsesEventStreamContentType \
+        TestChatResponsesFinalizesSIWCOnly TestSIWCCallbackBindsStateAndClient \
+        TestSIWCConcurrentRefreshPersistsRotation TestTextRequestViaResponsesConvertsClaudeDirectly \
+        TestTextRequestViaResponsesPreservesFlatCustomTool; do \
+      grep -q "^--- PASS: ${test} " /tmp/siwc-tests.log; \
+    done
+ARG APP_VERSION
+RUN --network=none go build -pgo="$(go list -m -f '{{.Dir}}' github.com/MoeForge/moejs)/default.pgo" \
+    -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=${APP_VERSION}" \
+    -o /out/new-api . && test -s /out/new-api
+
+FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libasan8 wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-ca-certificates
+COPY --from=backend /out/new-api /new-api
+COPY LICENSE NOTICE THIRD-PARTY-LICENSES.md /licenses/
+EXPOSE 3000
+WORKDIR /data
+ENTRYPOINT ["/new-api"]
