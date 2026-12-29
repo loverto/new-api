@@ -93,6 +93,44 @@ func TestChatResponsesFinalizesSIWCOnly(t *testing.T) {
 	}
 }
 
+func TestSIWCChatCacheOptions(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Request.Header.Set("Content-Type", "application/json")
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RequestURLPath:  "/v1/chat/completions",
+			RelayFormat:     relaytypes.RelayFormatOpenAI,
+			OriginModelName: "gpt-test",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:       constant.ChannelTypeSIWC,
+				UpstreamModelName: "gpt-test",
+			},
+		}
+		if remove {
+			info.ParamOverride = map[string]any{"operations": []any{
+				map[string]any{"mode": "delete", "path": "prompt_cache_options"},
+			}}
+		}
+		var chat dto.GeneralOpenAIRequest
+		require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-test","messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"thread-A","prompt_cache_options":{"mode":"implicit","ttl":"30m"},"prompt_cache_retention":"24h"}`, &chat))
+		a := &siwcrelay.Adaptor{}
+		capture := &chatResponsesCapture{Adaptor: a, ResponsesRequestFinalizer: a}
+		_, apiErr := textRequestViaResponses(c, info, capture, &chat)
+		require.NotNil(t, apiErr) // intentional stop at capture
+		var sent dto.OpenAIResponsesRequest
+		require.NoError(t, common.Unmarshal(capture.body, &sent))
+		require.JSONEq(t, `"thread-A"`, string(sent.PromptCacheKey))
+		require.Empty(t, sent.PromptCacheRetention)
+		if remove {
+			require.Empty(t, sent.PromptCacheOptions)
+		} else {
+			require.JSONEq(t, `{"mode":"implicit","ttl":"30m"}`, string(sent.PromptCacheOptions))
+		}
+	}
+}
+
 func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	type capturedRequest struct {
 		path string

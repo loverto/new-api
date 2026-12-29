@@ -8,8 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 
-	"github.com/QuantumNous/new-api/common"
+	"github.com/MoeForge/moego/ojson"
 )
 
 const (
@@ -67,50 +68,70 @@ func NewAuthorizationForClient(endpoint, redirectURI, hostID, agentName, clientI
 // NormalizeResponses prepares a stateless SIWC Responses request. The caller
 // must aggregate the upstream event stream if the downstream requested JSON.
 func NormalizeResponses(raw []byte) ([]byte, bool, error) {
-	var body map[string]any
-	if err := common.Unmarshal(raw, &body); err != nil || body == nil {
+	// Do not round-trip a long prompt through map[string]any: it reorders
+	// nested tool schemas and converts large integer literals to float64.
+	if !ojson.ValidBytes(raw) || !ojson.GetBytesNoCopy(raw, "@this").IsObject() {
 		return nil, false, errors.New("request must be a JSON object")
 	}
-	stream := false
-	if v, ok := body["stream"]; ok && v != nil {
-		var valid bool
-		stream, valid = v.(bool)
-		if !valid {
-			return nil, false, errors.New("stream must be a boolean")
-		}
+	doc := ojson.NewDoc(raw)
+	// Refuse ambiguous fields rather than editing only the first occurrence.
+	seen := make(map[string]bool)
+	duplicate := false
+	doc.Get("@this").ForEach(func(key, _ ojson.Result) bool {
+		duplicate = seen[key.Str]
+		seen[key.Str] = true
+		return !duplicate
+	})
+	if duplicate {
+		return nil, false, errors.New("duplicate SIWC request field")
+	}
+	stream := doc.Get("stream").Type
+	if stream != ojson.Null && stream != ojson.True && stream != ojson.False {
+		return nil, false, errors.New("stream must be a boolean")
 	}
 	for _, key := range []string{"previous_response_id", "conversation", "background"} {
-		if v, ok := body[key]; ok && v != nil {
-			inactive := false
-			if b, ok := v.(bool); ok && !b {
-				inactive = true
+		v := doc.Get(key)
+		if v.Type != ojson.Null && v.Type != ojson.False && !(v.Type == ojson.String && v.Str == "") {
+			return nil, false, fmt.Errorf("SIWC does not support %s", key)
+		}
+	}
+	input := doc.Get("input")
+	if input.Type == ojson.String {
+		if err := doc.Set("input", []map[string]string{{"role": "user", "content": input.Str}}); err != nil {
+			return nil, false, err
+		}
+	} else if input.IsArray() {
+		// Doc edits can invalidate the iterator. Collect positions first.
+		var system []int
+		i := 0
+		input.ForEach(func(_, item ojson.Result) bool {
+			kind := item.Get("type").Str
+			if (kind == "" || kind == "message") && item.Get("role").Str == "system" {
+				system = append(system, i)
 			}
-			if s, ok := v.(string); ok && s == "" {
-				inactive = true
-			}
-			if !inactive {
-				return nil, false, fmt.Errorf("SIWC does not support %s", key)
+			i++
+			return true
+		})
+		for _, index := range system {
+			if err := doc.Set("input."+strconv.Itoa(index)+".role", "developer"); err != nil {
+				return nil, false, err
 			}
 		}
 	}
-	if v, ok := body["input"].(string); ok {
-		body["input"] = []any{map[string]any{"role": "user", "content": v}}
-	} else if items, ok := body["input"].([]any); ok {
-		for _, v := range items {
-			if item, ok := v.(map[string]any); ok {
-				kind, _ := item["type"].(string)
-				role, _ := item["role"].(string)
-				if (kind == "" || kind == "message") && role == "system" {
-					item["role"] = "developer"
-				}
-			}
-		}
-	}
+	// SIWC rejects the legacy retention parameter. Keep prompt_cache_key,
+	// prompt_cache_options and message-level breakpoints exactly as supplied.
 	for _, key := range []string{"temperature", "top_p", "metadata", "user", "safety_identifier", "truncation", "prompt_cache_retention", "max_tool_calls", "max_output_tokens", "moderation", "multi_agent", "prompt", "top_logprobs", "conversation", "background", "previous_response_id"} {
-		delete(body, key)
+		if seen[key] {
+			if err := doc.Delete(key); err != nil {
+				return nil, false, err
+			}
+		}
 	}
-	body["store"] = false
-	body["stream"] = true
-	out, err := common.Marshal(body)
-	return out, stream, err
+	if err := doc.Set("store", false); err != nil {
+		return nil, false, err
+	}
+	if err := doc.Set("stream", true); err != nil {
+		return nil, false, err
+	}
+	return doc.Bytes(), stream == ojson.True, nil
 }

@@ -3,6 +3,7 @@ package siwcrelay
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"mime"
@@ -78,13 +79,20 @@ func (*Adaptor) FinalizeResponsesRequest(_ *relaycommon.RelayInfo, body []byte) 
 	return normalized, err
 }
 
-// Use only provider-owned headers at the fixed upstream; channel header
-// overrides must not expose the stored OAuth record via {api_key}.
+// Never enter the generic header override path: {api_key} would expand to
+// the stored OAuth record. Only copy selected conversation hints below.
 func (*Adaptor) SetupRequestHeader(_ *gin.Context, _ *http.Header, _ *relaycommon.RelayInfo) error {
 	return errors.New("SIWC uses provider-owned request headers")
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (any, error) {
+	return a.doRequest(c, info, body, service.SIWCChannelToken, channel.DoRequest)
+}
+
+func (a *Adaptor) doRequest(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader,
+	channelToken func(context.Context, int, string) (string, error),
+	send func(*gin.Context, *http.Request, *relaycommon.RelayInfo) (*http.Response, error),
+) (any, error) {
 	endpoint, err := a.GetRequestURL(info)
 	if err != nil {
 		return nil, err
@@ -94,19 +102,19 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io
 		return nil, err
 	}
 	ctx := c.Request.Context()
-	token, err := service.SIWCChannelToken(ctx, info.ChannelId, "")
+	token, err := channelToken(ctx, info.ChannelId, "")
 	if err != nil {
 		return nil, err
 	}
+	headers := inferenceHeaders(c, info)
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
+		req.Header = headers.Clone()
 		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-		resp, err := channel.DoRequest(c, req, info)
+		resp, err := send(c, req, info)
 		if err != nil {
 			return nil, err
 		}
@@ -120,7 +128,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io
 			return resp, nil
 		}
 		resp.Body.Close()
-		token, err = service.SIWCChannelToken(ctx, info.ChannelId, token)
+		token, err = channelToken(ctx, info.ChannelId, token)
 		if err != nil {
 			return nil, err
 		}

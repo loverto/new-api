@@ -115,6 +115,11 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	if !ok {
 		return nil, types.NewError(fmt.Errorf("expected OpenAI responses request, got %T", result.Value), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
+	// The shared Chat converter copies prompt_cache_key but not the Responses
+	// cache options. Use the post-policy Chat body, never the original ingress.
+	if chat, ok := request.(*dto.GeneralOpenAIRequest); ok && info.ChannelType == constant.ChannelTypeSIWC {
+		responsesReq.PromptCacheOptions = chat.PromptCacheOptions
+	}
 	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied)
 }
 

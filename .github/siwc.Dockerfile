@@ -52,9 +52,11 @@ RUN --network=none set -eo pipefail; \
       ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek \
       | tee /tmp/siwc-tests.log; \
     go test -count=1 -timeout=3m -v ./relay ./model ./middleware ./controller ./service \
-      -run 'RollingQuota|^Test(BillingSession|PreConsumeBilling|PrepareTieredBillingForSelectedGroup|TryReserveQuota|RedisBatchReserve|TokenCacheInit|TokenUpdateSynchronously|TokenAllowUserQuotaQuery|GetTokenUsage|GetAllTokensMasks|SearchTokensMasks|GetTokenMasks|UpdateTokenMasks|SetupContextForToken|RefundTaskQuota|MidjourneyRefund|SettleMidjourneyTaskBilling)|^(TestTryTieredSettleUsesFinalGroupAfterRetry|TestImageRequestReservesFinalQuantityBeforeUpstream|TestChatResponsesFinalizesSIWCOnly|TestIsResponsesEventStreamContentType|TestSIWCCallbackBindsStateAndClient|TestSIWCConcurrentRefreshPersistsRotation|TestTextRequestViaResponsesConvertsClaudeDirectly|TestTextRequestViaResponsesPreservesFlatCustomTool)$' \
+      -run 'RollingQuota|^Test(BillingSession|PreConsumeBilling|PrepareTieredBillingForSelectedGroup|TryReserveQuota|RedisBatchReserve|TokenCacheInit|TokenUpdateSynchronously|TokenAllowUserQuotaQuery|GetTokenUsage|GetAllTokensMasks|SearchTokensMasks|GetTokenMasks|UpdateTokenMasks|SetupContextForToken|RefundTaskQuota|MidjourneyRefund|SettleMidjourneyTaskBilling)|^(TestTryTieredSettleUsesFinalGroupAfterRetry|TestImageRequestReservesFinalQuantityBeforeUpstream|TestChatResponsesFinalizesSIWCOnly|TestSIWCChatCacheOptions|TestChannelAffinityHitCodexTemplatePassHeadersEffective|TestIsResponsesEventStreamContentType|TestSIWCCallbackBindsStateAndClient|TestSIWCConcurrentRefreshPersistsRotation|TestTextRequestViaResponsesConvertsClaudeDirectly|TestTextRequestViaResponsesPreservesFlatCustomTool)$' \
       | tee -a /tmp/siwc-tests.log; \
     for test in TestBufferSIWCResponses TestNormalizeEventStream TestAggregateResponses \
+        TestSIWCCachePrefix TestSIWCStatelessGuards TestSIWCAffinityRoundTrip TestSIWCAffinityRestrictions \
+        TestSIWCChatCacheOptions TestChannelAffinityHitCodexTemplatePassHeadersEffective \
         TestResponsesReasoningReplay TestIsResponsesEventStreamContentType \
         TestChatResponsesFinalizesSIWCOnly TestSIWCCallbackBindsStateAndClient \
         TestSIWCConcurrentRefreshPersistsRotation TestTextRequestViaResponsesConvertsClaudeDirectly \
