@@ -510,6 +510,7 @@ describe('API key rolling quota limits', () => {
         },
       })
       expect(payload).not.toHaveProperty('quota_usage')
+      expect(payload).not.toHaveProperty('loaded_key_id')
     }
   })
 
@@ -540,6 +541,7 @@ describe('API key rolling quota limits', () => {
       quota_limits: { '5h': 1, '24h': 0, '7d': 1_625_000, '30d': 123_457 },
     })
     expect(put.mock.calls[0][1]).not.toHaveProperty('quota_usage')
+    expect(put.mock.calls[0][1]).not.toHaveProperty('loaded_key_id')
   })
 
   test('preserves raw units that lose precision in the display currency when adding another limit', async () => {

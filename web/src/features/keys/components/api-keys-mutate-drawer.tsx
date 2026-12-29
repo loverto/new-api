@@ -112,6 +112,11 @@ type ApiKeyMutateDrawerProps = {
   currentRow?: ApiKey
 }
 
+function batchKeyName(name: string, index: number) {
+  if (index === 0 && name) return name
+  return `${name || 'default'}-${Math.random().toString(36).slice(2, 8)}`
+}
+
 export function ApiKeysMutateDrawer({
   open,
   onOpenChange,
@@ -124,9 +129,6 @@ export function ApiKeysMutateDrawer({
   const { status, loading: statusLoading } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [initializedTarget, setInitializedTarget] = useState<string | null>(
-    null
-  )
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
   // Fetch models
@@ -216,16 +218,23 @@ export function ApiKeysMutateDrawer({
     defaultValues: getApiKeyFormDefaultValues(defaultUseAutoGroup),
   })
 
-  // Load existing data when updating
+  // Keep readiness with the form snapshot, not in a second state update.
+  // Zero identifies a new key; an undefined id means no data loaded yet.
+  const formTarget = currentRowId ?? 0
+  const loadedKeyId = form.formState.defaultValues?.loaded_key_id
+  const isFormInitialized = open && loadedKeyId === formTarget
   useEffect(() => {
     if (!open) {
-      form.reset(
-        getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
-      )
-      setInitializedTarget(null)
+      if (loadedKeyId !== undefined) {
+        form.reset(
+          getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
+        )
+      }
       return
     }
     if (
+      isFormInitialized ||
+      statusLoading ||
       !groupsFetched ||
       groupsFetching ||
       !autoGroupsFetched ||
@@ -233,32 +242,33 @@ export function ApiKeysMutateDrawer({
     ) {
       return
     }
-    if (isUpdate && (!apiKeyFetched || apiKeyFetching)) return
-    if (statusLoading) return
-
-    const target = isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
-    if (initializedTarget === target) return
-    if (isUpdate && currentRow) {
-      if (apiKeyData?.success && apiKeyData.data?.id === currentRow.id) {
-        form.reset(
-          transformApiKeyToFormDefaults(
-            apiKeyData.data,
-            availableAutoGroupNames,
-            maxAutoGroups
-          )
-        )
-        setInitializedTarget(target)
+    if (isUpdate) {
+      if (
+        !apiKeyFetched ||
+        apiKeyFetching ||
+        !apiKeyData?.success ||
+        apiKeyData.data?.id !== formTarget
+      ) {
+        return
       }
+      form.reset({
+        ...transformApiKeyToFormDefaults(
+          apiKeyData.data,
+          availableAutoGroupNames,
+          maxAutoGroups
+        ),
+        loaded_key_id: formTarget,
+      })
     } else {
-      form.reset(
-        getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
-      )
-      setInitializedTarget(target)
+      form.reset({
+        ...getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto),
+        loaded_key_id: formTarget,
+      })
     }
   }, [
     open,
     isUpdate,
-    currentRow,
+    formTarget,
     form,
     defaultUseAutoGroup,
     statusLoading,
@@ -272,12 +282,10 @@ export function ApiKeysMutateDrawer({
     apiKeyFetching,
     availableAutoGroupNames,
     maxAutoGroups,
-    initializedTarget,
+    loadedKeyId,
+    isFormInitialized,
   ])
 
-  const formTarget =
-    isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
-  const isFormInitialized = initializedTarget === formTarget
   const [selectedGroup, autoGroupsMode, unlimitedQuota] = useWatch({
     control: form.control,
     name: ['group', 'auto_groups_mode', 'unlimited_quota'],
@@ -326,10 +334,7 @@ export function ApiKeysMutateDrawer({
         for (let i = 0; i < count; i++) {
           const result = await createApiKey({
             ...basePayload,
-            name:
-              i === 0 && data.name
-                ? data.name
-                : `${data.name || 'default'}-${Math.random().toString(36).slice(2, 8)}`,
+            name: batchKeyName(data.name, i),
           })
           if (result.success) {
             successCount++

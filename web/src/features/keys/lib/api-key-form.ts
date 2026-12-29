@@ -86,6 +86,8 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
 
   return z
     .object({
+      // RHF reset publishes the target and its defaults together. Never sent to the API.
+      loaded_key_id: z.number().optional(),
       name: z.string().min(1, t('Please enter a name')),
       remain_quota_dollars: z.number().optional(),
       quota_limit_amounts: z.record(z.enum(QUOTA_WINDOWS), z.string().trim()),
