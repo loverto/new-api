@@ -6,6 +6,8 @@ WORKDIR /build/web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts
 COPY web/ ./
+# The frontend typecheck includes a test importing this shared Go/TS fixture.
+COPY pkg/billingexpr/testdata/frontend_simulation.json /build/pkg/billingexpr/testdata/
 ENV CI=true DISABLE_ESLINT_PLUGIN=true
 RUN --network=none test "$(bun --version)" = 1.4.4 \
     && test "$(node --version)" = "v$(cat .node-version)" \
