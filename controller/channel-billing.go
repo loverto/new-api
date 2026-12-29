@@ -627,6 +627,11 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 // updateChannelBalance queries a built-in channel type's balance and stores
 // its detail next to the USD balance the query writes.
 func updateChannelBalance(channel *model.Channel) (channelBalanceResult, error) {
+	if channel.Type == constant.ChannelTypeSIWC {
+		// A ChatGPT plan is not a USD balance. Never record an unknown
+		// allowance as a zero balance or disable the channel because of it.
+		return channelBalanceResult{}, common.NewMessage("View usage in ChatGPT")
+	}
 	var result channelBalanceResult
 	var err error
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
@@ -783,7 +788,7 @@ func updateAllChannelsBalance(ctx context.Context, report func(processed, total 
 	}
 	enabled := make([]*model.Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status == common.ChannelStatusEnabled {
+		if channel.Status == common.ChannelStatusEnabled && channel.Type != constant.ChannelTypeSIWC {
 			enabled = append(enabled, channel)
 		}
 	}

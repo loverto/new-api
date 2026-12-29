@@ -303,6 +303,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	})
 
 	// Scanner goroutine with improved error handling
+	// Some providers interleave private account metadata with inference. Let
+	// that response's observer consume it before logging, timing or forwarding.
+	privateEvents, _ := resp.Body.(interface{ ConsumePrivateEvent(string) bool })
 	wg.Add(1)
 	common.RelayCtxGo(ctx, func() {
 		defer func() {
@@ -328,6 +331,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
+			if privateEvents != nil {
+				if raw, ok := strings.CutPrefix(data, "data:"); ok && privateEvents.ConsumePrivateEvent(strings.TrimSpace(raw)) {
+					continue
+				}
+			}
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")

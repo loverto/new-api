@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -39,21 +40,75 @@ var siwcPending = struct {
 	logins map[int]siwcLogin
 }{logins: make(map[int]siwcLogin)}
 
-func siwcLoginChannel(c *gin.Context) (*model.Channel, error) {
+func siwcChannel(c *gin.Context) (*model.Channel, error) {
 	c.Header("Cache-Control", "no-store")
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil || id <= 0 {
 		return nil, errors.New("invalid channel ID")
 	}
 	ch, err := model.GetChannelById(id, true)
-	if err != nil || ch.Type != constant.ChannelTypeSIWC || ch.ChannelInfo.IsMultiKey {
+	if err != nil || ch == nil || ch.Type != constant.ChannelTypeSIWC || ch.ChannelInfo.IsMultiKey {
 		return nil, errors.New("SIWC channel not found")
 	}
 	return ch, nil
 }
 
+// Only older registrations need the public issuer keys. No account identifier
+// or credential is sent to this endpoint. Reuse the verifier's JWKS cache.
+var siwcProfileKeys = oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), &http.Client{
+	Timeout:       4 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}), siwc.Issuer+"/.well-known/jwks.json")
+
+type siwcAccountUsage struct {
+	Status    string `json:"status"`
+	Email     string `json:"email,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	UsedQuota int64  `json:"used_quota"`
+	siwc.PlanUsage
+}
+
+// GetSIWCChannelUsage is read-only, including for disabled channels. This is
+// local authorization state, not an online check of whether consent was revoked.
+// Do not rotate credentials or generate a billable request on a dashboard read.
+func GetSIWCChannelUsage(c *gin.Context) {
+	ch, err := siwcChannel(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	result := siwcAccountUsage{Status: "not_connected", UsedQuota: ch.UsedQuota}
+	var cred siwc.Credentials
+	switch {
+	case ch.Key == "":
+	case common.UnmarshalJsonStr(ch.Key, &cred) != nil:
+		result.Status = "reauthorize"
+	case cred.ClientID == "" && cred.Subject == "" && cred.AccessToken == "" && cred.RefreshToken == "" && cred.IDToken == "":
+		// The host ID is persisted before the first authorization completes.
+	case !cred.Authorized() || cred.HostID == "" || cred.Subject == "" || cred.IDToken == "" || cred.ExpiresAt <= 0:
+		result.Status = "reauthorize"
+	default:
+		profile := cred.StoredProfile(c.Request.Context(), siwcProfileKeys)
+		result.Email = profile.Email
+		if result.Email != "" && c.GetInt("role") != common.RoleRootUser {
+			result.Email = common.MaskEmail(result.Email)
+		}
+		now := time.Now().Unix()
+		result.Status = "authorized"
+		result.ExpiresAt = cred.ExpiresAt
+		if cred.ExpiresAt <= now {
+			result.Status = "refresh_pending"
+		}
+		result.PlanUsage = siwc.NewUsageObserver(ch.Id, cred.AccessToken).Snapshot(now)
+		if result.PlanType == "" {
+			result.PlanType = profile.PlanType
+		}
+	}
+	common.ApiSuccess(c, result)
+}
+
 func StartSIWCLogin(c *gin.Context) {
-	ch, err := siwcLoginChannel(c)
+	ch, err := siwcChannel(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -139,7 +194,7 @@ func parseSIWCCallback(raw string, login siwcLogin) (string, string, error) {
 }
 
 func CompleteSIWCLogin(c *gin.Context) {
-	ch, err := siwcLoginChannel(c)
+	ch, err := siwcChannel(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return

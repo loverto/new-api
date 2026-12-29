@@ -39,7 +39,7 @@ func (e *StreamError) Status() int {
 // AggregateResponses reconstructs a non-streaming Responses result from the
 // mandatory SIWC SSE stream. Missing terminal events fail closed.
 func AggregateResponses(src io.Reader) ([]byte, error) {
-	scanner := bufio.NewScanner(src)
+	scanner := bufio.NewScanner(io.LimitReader(src, 64<<20))
 	scanner.Buffer(make([]byte, 4096), 16<<20)
 	items := map[int]any{}
 	var data []string
@@ -65,6 +65,10 @@ func AggregateResponses(src io.Reader) ([]byte, error) {
 			return nil, errors.New("invalid SIWC stream event")
 		}
 		switch event.Type {
+		case "codex.rate_limits":
+			if observer, ok := src.(interface{ ConsumePrivateEvent(string) bool }); ok {
+				observer.ConsumePrivateEvent(raw)
+			}
 		case "response.output_item.done":
 			if event.OutputIndex != nil && event.Item != nil {
 				items[*event.OutputIndex] = event.Item

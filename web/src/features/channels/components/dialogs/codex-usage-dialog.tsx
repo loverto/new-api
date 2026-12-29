@@ -170,9 +170,9 @@ function clampPercent(value: unknown): number {
   return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 0
 }
 
-function formatUnixSeconds(unixSeconds: unknown): string {
+function formatUnixSeconds(unixSeconds: unknown): string | undefined {
   const v = Number(unixSeconds)
-  return Number.isFinite(v) && v > 0 ? formatTimestampToDate(v) : '-'
+  return Number.isFinite(v) && v > 0 ? formatTimestampToDate(v) : undefined
 }
 
 function formatIsoTimestamp(value: unknown): string {
@@ -361,16 +361,14 @@ const RESET_CREDIT_STATUS_BADGE: Record<
   expired: { label: 'Expired', variant: 'warning' },
 }
 
-function getAccountTypeBadge(
-  value: unknown,
-  t: (key: string) => string
-): { label: string; variant: StatusBadgeProps['variant'] } {
-  const normalized = normalizePlanType(value)
+export function AccountTypeBadge({ planType }: { planType?: string }) {
+  const { t } = useTranslation()
+  const badge = PLAN_TYPE_BADGE[normalizePlanType(planType)] ?? {
+    label: String(planType || '') || t('Unknown'),
+    variant: 'neutral' as const,
+  }
   return (
-    PLAN_TYPE_BADGE[normalized] ?? {
-      label: String(value || '') || t('Unknown'),
-      variant: 'neutral' as const,
-    }
+    <StatusBadge label={badge.label} variant={badge.variant} copyable={false} />
   )
 }
 
@@ -387,15 +385,15 @@ function getResetCreditStatusBadge(
   )
 }
 
-function windowLabel(windowData?: CodexRateLimitWindow | null) {
-  const percent = clampPercent(windowData?.used_percent)
-  let variant: StatusBadgeProps['variant'] = 'info'
-  if (percent >= 95) {
-    variant = 'danger'
-  } else if (percent >= 80) {
-    variant = 'warning'
-  }
-  return { percent, variant }
+function windowVariant(
+  percent: number | undefined,
+  remaining: boolean
+): NonNullable<StatusBadgeProps['variant']> {
+  if (percent == null) return 'info'
+  const used = remaining ? 100 - percent : percent
+  if (used >= 95) return 'danger'
+  if (used >= 80) return 'warning'
+  return 'info'
 }
 
 function getUsageStatusBadge(
@@ -452,12 +450,45 @@ type RateLimitWindowProps = {
 }
 
 function RateLimitWindow(props: RateLimitWindowProps) {
-  const { t } = useTranslation()
   const hasData =
     !!props.window &&
     typeof props.window === 'object' &&
     Object.keys(props.window).length > 0
-  const { percent, variant } = windowLabel(props.window)
+
+  return (
+    <UsageWindowCard
+      title={props.title}
+      percent={hasData ? clampPercent(props.window?.used_percent) : undefined}
+      durationSeconds={props.window?.limit_window_seconds}
+      resetAt={props.window?.reset_at}
+      resetAfterSeconds={props.window?.reset_after_seconds}
+    />
+  )
+}
+
+export function UsageWindowCard(props: {
+  title: string
+  percent?: number
+  remaining?: boolean
+  durationSeconds?: number
+  resetAt?: number
+  resetAfterSeconds?: number
+}) {
+  const { t } = useTranslation()
+  const { percent, remaining = false } = props
+  const hasData = typeof percent === 'number' && Number.isFinite(percent)
+  if (remaining && !hasData) {
+    return (
+      <Card size='sm'>
+        <CardHeader>
+          <CardTitle className='text-sm font-semibold'>{props.title}</CardTitle>
+          <CardDescription>{t('Unavailable')}</CardDescription>
+        </CardHeader>
+      </Card>
+    )
+  }
+  const variant = windowVariant(percent, remaining)
+  const resetAt = hasData ? formatUnixSeconds(props.resetAt) : undefined
 
   return (
     <Card size='sm' className='gap-0 py-0'>
@@ -467,24 +498,24 @@ function RateLimitWindow(props: RateLimitWindowProps) {
             <CardTitle className='text-sm font-semibold'>
               {props.title}
             </CardTitle>
-            <CardDescription className='mt-1 text-xs'>
-              {t('Window:')}{' '}
-              {hasData
-                ? formatDurationSeconds(props.window?.limit_window_seconds, t)
-                : '-'}
-            </CardDescription>
+            {!remaining && (
+              <CardDescription className='mt-1 text-xs'>
+                {t('Window:')}{' '}
+                {hasData ? formatDurationSeconds(props.durationSeconds, t) : '-'}
+              </CardDescription>
+            )}
           </div>
           <div className='shrink-0 text-right'>
             <div
               className={cn(
                 'text-xl leading-none font-semibold tabular-nums',
-                percentTextClassName[variant ?? 'neutral']
+                percentTextClassName[variant]
               )}
             >
               {hasData ? `${percent}%` : '-'}
             </div>
             <div className='text-muted-foreground mt-1 text-[11px]'>
-              {t('Used')}
+              {remaining ? t('Remaining') : t('Used')}
             </div>
           </div>
         </div>
@@ -493,31 +524,42 @@ function RateLimitWindow(props: RateLimitWindowProps) {
         {hasData ? (
           <Progress
             value={percent}
-            aria-label={`${props.title} usage: ${percent}%`}
+            aria-label={
+              remaining
+                ? `${props.title} ${t('Remaining')}: ${percent}%`
+                : `${props.title} usage: ${percent}%`
+            }
             className='mt-1'
           />
         ) : (
           <div className='text-muted-foreground mt-1 text-sm'>-</div>
         )}
-        <div className='mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2'>
+        <div
+          className={cn(
+            'mt-3 grid grid-cols-1 gap-2 text-xs',
+            !remaining && 'sm:grid-cols-2'
+          )}
+        >
           <div className='min-w-0'>
             <div className='text-muted-foreground text-[11px]'>
               {t('Reset at:')}
             </div>
             <div className='break-all tabular-nums'>
-              {hasData ? formatUnixSeconds(props.window?.reset_at) : '-'}
+              {resetAt ?? (remaining ? t('Unavailable') : '-')}
             </div>
           </div>
-          <div className='min-w-0 sm:text-right'>
-            <div className='text-muted-foreground text-[11px]'>
-              {t('Resets in:')}
+          {!remaining && (
+            <div className='min-w-0 sm:text-right'>
+              <div className='text-muted-foreground text-[11px]'>
+                {t('Resets in:')}
+              </div>
+              <div className='tabular-nums'>
+                {hasData
+                  ? formatDurationSeconds(props.resetAfterSeconds, t)
+                  : '-'}
+              </div>
             </div>
-            <div className='tabular-nums'>
-              {hasData
-                ? formatDurationSeconds(props.window?.reset_after_seconds, t)
-                : '-'}
-            </div>
-          </div>
+          )}
         </div>
       </CardContent>
     </Card>
@@ -541,7 +583,7 @@ function RateLimitWindowGrid(props: {
   )
 }
 
-function SectionHeading(props: {
+export function SectionHeading(props: {
   title: string
   description?: string
   children?: ReactNode
@@ -600,7 +642,46 @@ function RateLimitGroupSection(props: RateLimitGroupSectionProps) {
   )
 }
 
-function InfoField(props: {
+export function AccountStatusCard(props: {
+  title: string
+  badges: ReactNode
+  children: ReactNode
+  onRefresh?: () => void | Promise<void>
+  isRefreshing?: boolean
+}) {
+  const { t } = useTranslation()
+  return (
+    <Card size='sm' className='bg-muted/30 gap-0 py-0'>
+      <CardHeader className='p-4 pb-2'>
+        <CardTitle className='text-muted-foreground text-xs font-medium'>
+          {props.title}
+        </CardTitle>
+        {props.onRefresh ? (
+          <CardAction>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={props.onRefresh}
+              disabled={Boolean(props.isRefreshing)}
+            >
+              <RefreshCw data-icon='inline-start' />
+              {t('Refresh')}
+            </Button>
+          </CardAction>
+        ) : null}
+      </CardHeader>
+      <CardContent className='p-4 pt-0'>
+        <div className='flex flex-wrap items-center gap-2'>{props.badges}</div>
+        <div className='mt-4 grid grid-cols-1 gap-3 md:grid-cols-2'>
+          {props.children}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+export function InfoField(props: {
   label: string
   value?: string | null
   mono?: boolean
@@ -943,7 +1024,6 @@ export function CodexUsageDialog({
 
   const rateLimit = payload?.rate_limit
   const accountType = payload?.plan_type ?? rateLimit?.plan_type
-  const accountBadge = getAccountTypeBadge(accountType, t)
   const additionalRateLimits = (payload?.additional_rate_limits ?? []).filter(
     (item) => item && Object.keys(item).length > 0
   )
@@ -1108,33 +1188,13 @@ export function CodexUsageDialog({
           </div>
         )}
 
-        <Card size='sm' className='bg-muted/30 gap-0 py-0'>
-          <CardHeader className='p-4 pb-2'>
-            <CardTitle className='text-muted-foreground text-xs font-medium'>
-              {t('Codex Account Status')}
-            </CardTitle>
-            {onRefresh ? (
-              <CardAction>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  onClick={onRefresh}
-                  disabled={Boolean(isRefreshing)}
-                >
-                  <RefreshCw data-icon='inline-start' />
-                  {t('Refresh')}
-                </Button>
-              </CardAction>
-            ) : null}
-          </CardHeader>
-          <CardContent className='p-4 pt-0'>
-            <div className='flex flex-wrap items-center gap-2'>
-              <StatusBadge
-                label={accountBadge.label}
-                variant={accountBadge.variant}
-                copyable={false}
-              />
+        <AccountStatusCard
+          title={t('Codex Account Status')}
+          onRefresh={onRefresh}
+          isRefreshing={isRefreshing}
+          badges={
+            <>
+              <AccountTypeBadge planType={accountType} />
               {getUsageStatusBadge(rateLimit, t)}
               <StatusBadge
                 label={`HTTP ${response?.upstream_status ?? '-'}`}
@@ -1160,23 +1220,22 @@ export function CodexUsageDialog({
                   copyable={false}
                 />
               ) : null}
-            </div>
-            <div className='mt-4 grid grid-cols-1 gap-3 md:grid-cols-2'>
-              <InfoField label={t('Email')} value={payload?.email} copyable />
-              <InfoField
-                label={t('Channel')}
-                value={channelLabel}
-                copyable={false}
-              />
-              <InfoField
-                label='User ID'
-                value={payload?.user_id}
-                mono
-                className='md:col-span-2'
-              />
-            </div>
-          </CardContent>
-        </Card>
+            </>
+          }
+        >
+          <InfoField label={t('Email')} value={payload?.email} copyable />
+          <InfoField
+            label={t('Channel')}
+            value={channelLabel}
+            copyable={false}
+          />
+          <InfoField
+            label='User ID'
+            value={payload?.user_id}
+            mono
+            className='md:col-span-2'
+          />
+        </AccountStatusCard>
 
         <Collapsible
           open={showResetCredits}

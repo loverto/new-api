@@ -149,6 +149,7 @@ func FetchSIWCChannelModels(ctx context.Context, ch *model.Channel) ([]string, e
 			continue
 		}
 		defer resp.Body.Close()
+		siwc.NewUsageObserver(ch.Id, token).ObserveHeaders(resp)
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("SIWC model list returned HTTP %d", resp.StatusCode)
 		}

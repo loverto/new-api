@@ -874,6 +874,43 @@ export async function getPrefillGroups(
   return res.data
 }
 
+export type SIWCUsageWindow = {
+  remaining_percent: number
+  reset_at?: number
+}
+
+export type SIWCUsage = {
+  status: 'not_connected' | 'reauthorize' | 'authorized' | 'refresh_pending'
+  email?: string
+  plan_type?: string
+  expires_at?: number
+  used_quota: number
+  observed_at?: number
+  five_hour?: SIWCUsageWindow
+  weekly?: SIWCUsageWindow
+  credits?: {
+    balance?: number
+    unlimited: boolean
+    has_credits: boolean
+  }
+}
+
+/** Read the saved account and last reported usage without refreshing credentials. */
+export async function getSIWCUsage(
+  channelId: number,
+  signal?: AbortSignal
+): Promise<SIWCUsage> {
+  const res = await api.get<{
+    success: boolean
+    message?: string
+    data: SIWCUsage
+  }>(
+    `/api/channel/${channelId}/siwc/usage`,
+    channelActionConfig({ signal, disableDuplicate: true })
+  )
+  return requireServerSuccess(res.data).data
+}
+
 export async function startSIWCLogin(channelId: number): Promise<string> {
   const res = await api.post<{
     success: boolean

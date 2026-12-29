@@ -119,8 +119,15 @@ func (a *Adaptor) doRequest(c *gin.Context, info *relaycommon.RelayInfo, body io
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusUnauthorized || attempt != 0 {
+			observer := siwc.NewUsageObserver(info.ChannelId, token)
+			observer.ObserveHeaders(resp)
 			if resp.StatusCode == http.StatusOK {
 				normalizeEventStream(resp)
+				// Both native Responses and Chat conversions read this body.
+				resp.Body = struct {
+					io.ReadCloser
+					*siwc.UsageObserver
+				}{resp.Body, observer}
 			}
 			if resp.StatusCode == http.StatusOK && !info.IsStream {
 				return bufferResponse(resp)
@@ -205,7 +212,7 @@ func hasPlainResponsesEvent(reader *bufio.Reader) bool {
 				return false
 			}
 			switch event.Type {
-			case "response.created", "response.in_progress", "response.output_item.added",
+			case "codex.rate_limits", "response.created", "response.in_progress", "response.output_item.added",
 				"response.output_text.delta", "response.completed", "response.incomplete",
 				"response.failed", "response.error", "error":
 				return true
@@ -224,7 +231,7 @@ func bufferResponse(resp *http.Response) (*http.Response, error) {
 	if mediaType != "text/event-stream" {
 		return nil, errors.New("SIWC expected a Responses event stream")
 	}
-	payload, err := siwc.AggregateResponses(io.LimitReader(resp.Body, 64<<20))
+	payload, err := siwc.AggregateResponses(resp.Body)
 	status := resp.StatusCode
 	if err != nil {
 		var failure *siwc.StreamError

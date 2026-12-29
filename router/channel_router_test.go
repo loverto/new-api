@@ -24,6 +24,18 @@ func TestChannelDefaultBaseURLsRequireReadPermission(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 }
 
+func TestSIWCUsagePermission(t *testing.T) {
+	assertChannelRoutePermission(t, http.MethodGet, "/:id/siwc/usage", authz.ChannelRead, controller.GetSIWCChannelUsage)
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/siwc/login", authz.ChannelSensitiveWrite, controller.StartSIWCLogin)
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/siwc/login/complete", authz.ChannelSensitiveWrite, controller.CompleteSIWCLogin)
+	assertChannelRoutePermission(t, http.MethodGet, "/:id/codex/usage", authz.ChannelRead, controller.GetCodexChannelUsage)
+	engine := gin.New()
+	registerChannelRoutes(engine.Group("/api"))
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/channel/1/siwc/usage", nil))
+	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+}
+
 func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodGet, "/priority/order", authz.ChannelRead, controller.GetChannelPriorityOrder)
 	assertChannelRoutePermission(t, http.MethodPost, "/priority/reorder", authz.ChannelWrite, controller.ReorderChannelPriority)

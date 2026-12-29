@@ -2,9 +2,11 @@ package siwc
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -89,6 +91,12 @@ func TestExchangeVerifiesIdentityAndGrantedPlanScope(t *testing.T) {
 			assert.Equal(t, "test-verifier", r.Form.Get("code_verifier"))
 			assert.Equal(t, Resource, r.Form.Get("resource"))
 			claims := jwt.MapClaims{"iss": server.URL, "aud": clientID, "sub": "test-account", "nonce": "test-nonce", "exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix()}
+			claims["email"] = "member@example.invalid"
+			claims["email_verified"] = true
+			claims["https://api.openai.com/auth"] = map[string]string{"chatgpt_plan_type": "Plus", "other": "not-for-display"}
+			if r.Form.Get("code") == "expired" {
+				claims["exp"] = time.Now().Add(-time.Minute).Unix()
+			}
 			signed := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 			signed.Header["kid"] = "test-key"
 			raw, err := signed.SignedString(privateKey)
@@ -121,9 +129,47 @@ func TestExchangeVerifiesIdentityAndGrantedPlanScope(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "test-account", creds.Subject)
 	assert.True(t, creds.Authorized())
+	assert.Equal(t, Profile{Email: "member@example.invalid", PlanType: "plus"}, creds.StoredProfile(ctx, nil))
+	_, err = Exchange(ctx, provider, server.Client(), server.URL+"/token", redirect, "expired", clientID, auth)
+	require.Error(t, err)
 	_, err = Exchange(ctx, provider, server.Client(), server.URL+"/token", redirect, "without-consent", clientID, auth)
 	require.ErrorContains(t, err, "was not granted")
 	auth.Nonce = "wrong"
 	_, err = Exchange(ctx, provider, server.Client(), server.URL+"/token", redirect, "valid", clientID, auth)
 	require.ErrorContains(t, err, "invalid SIWC identity claims")
+}
+
+func TestSIWCLegacyProfile(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	public := &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{&key.PublicKey}}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		change jwt.MapClaims
+		want   Profile
+	}{
+		{"valid", nil, Profile{Email: "legacy@example.invalid", PlanType: "plus"}},
+		{"unverified", jwt.MapClaims{"email_verified": false}, Profile{PlanType: "plus"}},
+		{"no verification", jwt.MapClaims{"email_verified": nil}, Profile{PlanType: "plus"}},
+		{"expired", jwt.MapClaims{"exp": 1}, Profile{}},
+		{"wrong account", jwt.MapClaims{"sub": "another"}, Profile{}},
+		{"wrong client", jwt.MapClaims{"aud": "another"}, Profile{}},
+		{"wrong issuer", jwt.MapClaims{"iss": "https://example.invalid"}, Profile{}},
+		{"wrong party", jwt.MapClaims{"azp": "another"}, Profile{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwt.MapClaims{
+				"iss": Issuer, "aud": "fixture-client", "sub": "fixture-account",
+				"email": "legacy@example.invalid", "email_verified": true, "exp": time.Now().Add(time.Hour).Unix(),
+				"https://api.openai.com/auth": map[string]string{"chatgpt_plan_type": "plus"},
+			}
+			maps.Copy(claims, tc.change)
+			signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(key)
+			require.NoError(t, err)
+			cred := Credentials{ClientID: "fixture-client", Subject: "fixture-account", IDToken: signed}
+			assert.Equal(t, tc.want, cred.StoredProfile(ctx, public))
+			assert.Empty(t, cred.StoredProfile(ctx, &oidc.StaticKeySet{}))
+		})
+	}
 }

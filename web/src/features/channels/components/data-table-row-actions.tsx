@@ -25,6 +25,7 @@ import {
   PlugZap,
   Gauge,
   DollarSign,
+  UserRound,
   Download,
   Copy,
   Power,
@@ -59,6 +60,7 @@ import {
 } from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { CHANNEL_TYPE_SIWC } from '../constants'
 import {
   useChannelBalanceQueryable,
   useChannelModelFetchable,
@@ -85,7 +87,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const channel = row.original
   const modelFetchable = useChannelModelFetchable(channel)
   const balanceQueryable = useChannelBalanceQueryable(channel)
-  const { setOpen, setCurrentRow, upstream } = useChannels()
+  const { setOpen, setCurrentRow, sensitiveVisible, upstream } = useChannels()
+  const isSIWC = channel.type === CHANNEL_TYPE_SIWC
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -287,10 +290,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Query Balance */}
           {balanceQueryable && (
-            <DropdownMenuItem onClick={handleQueryBalance}>
-              {t('Query Balance')}
+            <DropdownMenuItem
+              onClick={handleQueryBalance}
+              disabled={isSIWC && !sensitiveVisible}
+            >
+              {isSIWC ? t('Account Info') : t('Query Balance')}
               <DropdownMenuShortcut>
-                <DollarSign size={16} />
+                {isSIWC ? <UserRound size={16} /> : <DollarSign size={16} />}
               </DropdownMenuShortcut>
             </DropdownMenuItem>
           )}

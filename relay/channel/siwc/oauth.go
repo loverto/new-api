@@ -18,15 +18,16 @@ import (
 const directScope = "chatgpt.tokens.use.direct"
 
 type Credentials struct {
-	HostID            string `json:"host_id"`
-	ClientID          string `json:"client_id"`
-	AccessToken       string `json:"access_token"`
-	RefreshToken      string `json:"refresh_token"`
-	IDToken           string `json:"id_token"`
-	Scope             string `json:"scope"`
-	Subject           string `json:"subject"`
-	ExpiresAt         int64  `json:"expires_at"`
-	EarliestRefreshAt int64  `json:"earliest_refresh_at,omitempty"`
+	HostID            string   `json:"host_id"`
+	ClientID          string   `json:"client_id"`
+	AccessToken       string   `json:"access_token"`
+	RefreshToken      string   `json:"refresh_token"`
+	IDToken           string   `json:"id_token"`
+	Scope             string   `json:"scope"`
+	Subject           string   `json:"subject"`
+	ExpiresAt         int64    `json:"expires_at"`
+	EarliestRefreshAt int64    `json:"earliest_refresh_at,omitempty"`
+	Profile           *Profile `json:"profile,omitempty"`
 }
 
 type tokenResponse struct {
@@ -67,7 +68,13 @@ func Exchange(ctx context.Context, provider *oidc.Provider, client *http.Client,
 	if idToken.AccessTokenHash != "" && idToken.VerifyAccessToken(token.AccessToken) != nil {
 		return nil, errors.New("SIWC identity token does not match the access token")
 	}
-	return &Credentials{EarliestRefreshAt: token.EarliestRefreshAt, ClientID: clientID, AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, IDToken: token.IDToken, Scope: scope, Subject: idToken.Subject, ExpiresAt: time.Now().Unix() + token.ExpiresIn}, nil
+	profile := verifiedProfile(idToken, clientID)
+	return &Credentials{
+		EarliestRefreshAt: token.EarliestRefreshAt, ClientID: clientID,
+		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken,
+		IDToken: token.IDToken, Scope: scope, Subject: idToken.Subject,
+		ExpiresAt: time.Now().Unix() + token.ExpiresIn, Profile: &profile,
+	}, nil
 }
 
 func hasScope(scopes, required string) bool {

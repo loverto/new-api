@@ -63,6 +63,7 @@ import { truncateText } from '@/lib/utils'
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
   CHANNEL_STATUS_CONFIG,
+  CHANNEL_TYPE_SIWC,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
@@ -400,6 +401,68 @@ export function BalanceCell({ channel }: { channel: Channel }) {
           })
         )
       : usedFull
+  const isSIWC = channel.type === CHANNEL_TYPE_SIWC && !isTagRow
+  const usedLabel = isSIWC
+    ? `${t('Local channel usage (New API)')} ${usedFull}`
+    : `${t('Used:')} ${usedFull}`
+  const maskedUsedLabel = `${t('Used:')} ${SENSITIVE_MASK}`
+  const usedBadge = (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <StatusBadge
+            label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
+            variant='neutral'
+            size='sm'
+            copyable={false}
+            showDot={false}
+            className='cursor-help'
+          />
+        }
+      />
+      <TooltipContent>
+        <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
+      </TooltipContent>
+    </Tooltip>
+  )
+
+  if (isSIWC) {
+    return (
+      <TooltipProvider>
+        <div className='-ml-1.5 flex items-center gap-1'>
+          {usedBadge}
+          {sensitiveVisible ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant='ghost'
+                    size='sm'
+                    className='h-auto rounded-full p-0'
+                    aria-haspopup='dialog'
+                    onClick={() => {
+                      setCurrentRow(channel)
+                      setOpen('balance-query')
+                    }}
+                  >
+                    <StatusBadge
+                      label={t('Account Info')}
+                      variant='info'
+                      copyable={false}
+                    />
+                  </Button>
+                }
+              />
+              <TooltipContent>{t('SIWC Account & Usage')}</TooltipContent>
+            </Tooltip>
+          ) : (
+            <StatusBadge label={SENSITIVE_MASK} variant='info' copyable={false} />
+          )}
+        </div>
+      </TooltipProvider>
+    )
+  }
+
   let remainingFull = withSuffix(
     formatCurrencyFromUSD(balance, balanceFormatOptions)
   )
@@ -435,9 +498,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
           })
         : remainingFull
   }
-  const usedLabel = `${t('Used:')} ${usedFull}`
   const remainingLabel = `${t('Remaining:')} ${remainingFull}`
-  const maskedUsedLabel = `${t('Used:')} ${SENSITIVE_MASK}`
   const maskedRemainingLabel = `${t('Remaining:')} ${SENSITIVE_MASK}`
 
   // Tag row: only show cumulative used quota
@@ -576,23 +637,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   return (
     <TooltipProvider>
       <div className='-ml-1.5 flex items-center gap-1'>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <StatusBadge
-                label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
-                variant='neutral'
-                size='sm'
-                copyable={false}
-                showDot={false}
-                className='cursor-help'
-              />
-            }
-          />
-          <TooltipContent>
-            <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-          </TooltipContent>
-        </Tooltip>
+        {usedBadge}
         <Tooltip>
           <TooltipTrigger
             render={

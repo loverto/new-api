@@ -1,17 +1,82 @@
 package siwcrelay
 
 import (
+	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relay/channel/siwc"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSIWCUsagePrivateEvents(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, kind := range []string{"stream", "buffer"} {
+		t.Run(kind, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Request.Header.Set("X-Codex-Secondary-Used-Percent", "90")
+			c.Request.Header.Set("X-Codex-Secondary-Window-Minutes", "10080")
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 42, ChannelType: constant.ChannelTypeSIWC}}
+			info.IsStream = kind == "stream"
+			info.RelayMode = relayconstant.RelayModeResponses
+			token := func(context.Context, int, string) (string, error) { return kind, nil }
+			const private = `{"type":"codex.rate_limits","plan_type":"plus","credits":{"has_credits":true,"unlimited":false,"balance":"27"}}`
+			const final = `{"type":"response.completed","response":{"id":"resp_test","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}`
+			send := func(_ *gin.Context, req *http.Request, _ *relaycommon.RelayInfo) (*http.Response, error) {
+				assert.Empty(t, req.Header.Get("X-Codex-Secondary-Used-Percent"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"Content-Type":                   {"text/plain"},
+						"X-Codex-Primary-Window-Minutes": {"300"},
+						"X-Codex-Primary-Used-Percent":   {"25"},
+					},
+					Body: io.NopCloser(strings.NewReader("data: " + private + "\n\ndata: " + final + "\n\ndata: [DONE]\n\n")),
+				}, nil
+			}
+			resp, err := (&Adaptor{}).doRequest(c, info, strings.NewReader("{}"), token, send)
+			require.NoError(t, err)
+			r := resp.(*http.Response)
+			defer r.Body.Close()
+			assert.Empty(t, r.Header.Get("X-Codex-Primary-Used-Percent"))
+			if info.IsStream {
+				var events []string
+				helper.StreamScannerHandler(c, r, info, func(data string, _ *helper.StreamResult) {
+					events = append(events, data)
+				})
+				assert.Equal(t, []string{final}, events)
+				assert.EqualValues(t, 1, info.ReceivedResponseCount)
+			} else {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"id":"resp_test","output":[],"usage":{"input_tokens":3,"output_tokens":1}}`, string(body))
+			}
+			snapshot := siwc.NewUsageObserver(42, kind).Snapshot(time.Now().Unix())
+			assert.Equal(t, "plus", snapshot.PlanType)
+			assert.Equal(t, &siwc.UsageWindow{RemainingPercent: 75}, snapshot.FiveHour)
+			assert.Nil(t, snapshot.Weekly)
+			require.NotNil(t, snapshot.Credits)
+			require.NotNil(t, snapshot.Credits.Balance)
+			assert.Equal(t, float64(27), *snapshot.Credits.Balance)
+		})
+	}
+}
 
 func TestBufferSIWCResponses(t *testing.T) {
 	for _, tt := range []struct {

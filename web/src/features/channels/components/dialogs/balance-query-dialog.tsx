@@ -36,6 +36,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
 
 import { getCodexUsage, updateChannelBalance } from '../../api'
+import { CHANNEL_TYPE_SIWC } from '../../constants'
 import { channelsQueryKeys } from '../../lib'
 import { formatChannelBalanceSummary } from '../../lib/channel-balance'
 import { ChannelBalanceDetails } from '../channel-balance-details'
@@ -44,6 +45,7 @@ import {
   CodexUsageDialog,
   type CodexUsageDialogData,
 } from './codex-usage-dialog'
+import { SIWCUsageDialog } from './siwc-usage-dialog'
 
 type BalanceQueryDialogProps = {
   initialRawResponse?: string
@@ -52,6 +54,22 @@ type BalanceQueryDialogProps = {
 }
 
 export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
+  const { currentRow, sensitiveVisible } = useChannels()
+  if (currentRow?.type === CHANNEL_TYPE_SIWC) {
+    if (!props.open || !sensitiveVisible) return null
+    return (
+      <SIWCUsageDialog
+        key={currentRow.id}
+        channelId={currentRow.id}
+        channelName={currentRow.name}
+        onOpenChange={props.onOpenChange}
+      />
+    )
+  }
+  return <ChannelBalanceDialog {...props} />
+}
+
+function ChannelBalanceDialog(props: BalanceQueryDialogProps) {
   const { t, i18n } = useTranslation()
   const { currentRow, setCurrentRow } = useChannels()
   const queryClient = useQueryClient()

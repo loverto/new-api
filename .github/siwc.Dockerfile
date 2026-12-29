@@ -12,11 +12,22 @@ ENV CI=true DISABLE_ESLINT_PLUGIN=true
 RUN --network=none test "$(bun --version)" = 1.4.4 \
     && test "$(node --version)" = "v$(cat .node-version)" \
     && bun check -b
-# The package's lint script includes "."; use its config with just the keys feature.
-RUN --network=none bun run oxlint -c .oxlintrc.json src/features/keys/
+# Limit lint to the fork's features and the account dialog entry points.
+RUN --network=none bun run oxlint -c .oxlintrc.json src/features/keys/ \
+    src/features/channels/api.ts \
+    src/features/channels/components/channels-columns.tsx \
+    src/features/channels/components/data-table-row-actions.tsx \
+    src/features/channels/components/dialogs/balance-query-dialog.tsx \
+    src/features/channels/components/dialogs/codex-usage-dialog.tsx \
+    src/features/channels/components/dialogs/siwc-usage-dialog.tsx \
+    src/features/channels/components/__tests__/siwc-usage-dialog.test.tsx
 RUN --network=none node node_modules/vitest/vitest.mjs run --maxWorkers=2 \
     src/features/keys/ \
     src/features/channels/components/__tests__/siwc-credential-panel.test.tsx \
+    src/features/channels/components/__tests__/siwc-usage-dialog.test.tsx \
+    src/features/channels/components/__tests__/channel-balance-cell.test.tsx \
+    src/features/channels/components/__tests__/row-actions-query-balance.test.tsx \
+    src/features/channels/lib/__tests__/update-all-balances.test.ts \
     src/features/channels/lib/__tests__/new-api-channel.test.ts
 ARG APP_VERSION
 RUN --network=none VITE_REACT_APP_VERSION="${APP_VERSION}" bun run build \
@@ -43,7 +54,7 @@ ENTRYPOINT ["/model.test"]
 
 FROM go-source AS backend
 COPY --from=web /build/web/dist ./web/dist
-RUN go list -deps -test . ./relay ./model ./middleware ./service ./controller \
+RUN go list -deps -test . ./relay ./relay/helper ./router ./model ./middleware ./service ./controller \
     ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek >/dev/null
 ENV GOPROXY=off
 RUN --network=none go mod verify
@@ -51,10 +62,17 @@ RUN --network=none set -eo pipefail; \
     go test -count=1 -timeout=3m -v \
       ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek \
       | tee /tmp/siwc-tests.log; \
+    go test -count=1 -timeout=3m -v ./router ./relay/helper ./controller \
+      -run '^Test(SIWCUsagePermission|SIWCChannelUsage|StreamScannerHandler_OrderPreserved|StreamScannerHandler_SkipsNonDataLines)$' \
+      | tee -a /tmp/siwc-tests.log; \
     go test -count=1 -timeout=3m -v ./relay ./model ./middleware ./controller ./service \
       -run 'RollingQuota|^Test(BillingSession|PreConsumeBilling|PrepareTieredBillingForSelectedGroup|TryReserveQuota|RedisBatchReserve|TokenCacheInit|TokenUpdateSynchronously|TokenAllowUserQuotaQuery|GetTokenUsage|GetAllTokensMasks|SearchTokensMasks|GetTokenMasks|UpdateTokenMasks|SetupContextForToken|RefundTaskQuota|MidjourneyRefund|SettleMidjourneyTaskBilling)|^(TestTryTieredSettleUsesFinalGroupAfterRetry|TestImageRequestReservesFinalQuantityBeforeUpstream|TestChatResponsesFinalizesSIWCOnly|TestSIWCChatCacheOptions|TestChannelAffinityHitCodexTemplatePassHeadersEffective|TestIsResponsesEventStreamContentType|TestSIWCCallbackBindsStateAndClient|TestSIWCConcurrentRefreshPersistsRotation|TestTextRequestViaResponsesConvertsClaudeDirectly|TestTextRequestViaResponsesPreservesFlatCustomTool)$' \
       | tee -a /tmp/siwc-tests.log; \
     for test in TestBufferSIWCResponses TestNormalizeEventStream TestAggregateResponses \
+        TestSIWCUsagePermission TestSIWCChannelUsage TestSIWCLegacyProfile \
+        TestExchangeVerifiesIdentityAndGrantedPlanScope TestSIWCUsagePrivateEvents \
+        TestSIWCUsageUnknownIsNotZero TestSIWCUsageObservations \
+        TestStreamScannerHandler_OrderPreserved TestStreamScannerHandler_SkipsNonDataLines \
         TestSIWCCachePrefix TestSIWCStatelessGuards TestSIWCAffinityRoundTrip TestSIWCAffinityRestrictions \
         TestSIWCChatCacheOptions TestChannelAffinityHitCodexTemplatePassHeadersEffective \
         TestResponsesReasoningReplay TestIsResponsesEventStreamContentType \
