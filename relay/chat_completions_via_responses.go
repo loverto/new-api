@@ -157,7 +157,8 @@ func workBuddyConversationKey(c *gin.Context, info *relaycommon.RelayInfo, model
 	const header = "X-Conversation-Id"
 	if info.IsChannelTest || info.IsPlayground || info.UserId <= 0 || info.TokenId <= 0 ||
 		info.OriginModelName == "" || model == "" || common.CryptoSecret == "" ||
-		c.Request.Method != http.MethodPost || !strings.Contains(strings.ToLower(c.Request.UserAgent()), "workbuddy") {
+		c.Request.Method != http.MethodPost || len(c.Request.Header.Values("User-Agent")) != 1 ||
+		!strings.Contains(strings.ToLower(c.Request.UserAgent()), "workbuddy") {
 		return ""
 	}
 	values := c.Request.Header.Values(header)
@@ -173,6 +174,15 @@ func workBuddyConversationKey(c *gin.Context, info *relaycommon.RelayInfo, model
 	switch strings.ToLower(id) {
 	case "null", "undefined", "none":
 		return ""
+	}
+	// Leave independent header policies in charge. In particular, don't
+	// pair a derived key with a raw ID forwarded by a pass-through rule.
+	for name, value := range relaycommon.GetEffectiveHeaderOverride(info) {
+		template, _ := value.(string)
+		if strings.EqualFold(name, header) || channel.IsHeaderPassthroughRuleKey(name) ||
+			(strings.HasPrefix(template, "{client_header:") && strings.Contains(strings.ToLower(template), "x-conversation-id")) {
+			return ""
+		}
 	}
 	for _, effect := range info.RequestPluginHeaders {
 		for _, name := range effect.Remove {
@@ -198,7 +208,7 @@ func workBuddyConversationKey(c *gin.Context, info *relaycommon.RelayInfo, model
 	}
 	scope := fmt.Sprintf("%d:%d:%d:%q:%q:%q:%q", info.ChannelId, info.UserId, info.TokenId,
 		info.UsingGroup, info.OriginModelName, model, id)
-	return common.GenerateHMACWithKey([]byte("workbuddy-prompt-cache-v1:"+common.CryptoSecret), scope)
+	return common.GenerateHMAC("workbuddy-prompt-cache-v1:" + scope)
 }
 
 // Explicit markers can cause additional cache writes. This separate opt-in

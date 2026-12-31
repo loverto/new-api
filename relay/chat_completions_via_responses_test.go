@@ -159,7 +159,9 @@ func TestWorkBuddyConversationKey(t *testing.T) {
 		assert.Equal(t, id, c.Request.Header.Get(header))
 		headers := make(http.Header)
 		require.NoError(t, capture.SetupRequestHeader(c, &headers, info))
-		assert.Empty(t, headers.Get(header))
+		out := &http.Request{Header: headers}
+		require.NoError(t, channel.ApplyHeaderOverride(info, c, out))
+		assert.Empty(t, out.Header.Get(header))
 
 		cloud, _ := gin.CreateTestContext(httptest.NewRecorder())
 		cloud.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(capture.body)))
@@ -244,7 +246,8 @@ func TestWorkBuddyConversationIsolation(t *testing.T) {
 	for _, scenario := range []string{
 		"default", "off", "observe", "blank-filter-other-client", "missing", "duplicate", "joined",
 		"oversize", "space", "placeholder", "user", "token", "test", "passthrough", "native", "override",
-		"plugin-remove", "plugin-set", "plugin-removed-key",
+		"plugin-remove", "plugin-set", "plugin-removed-key", "ambiguous-agent", "other-channel",
+		"header-override", "header-pass", "header-alias", "truncated", "non-ascii",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			rule := policy
@@ -266,6 +269,12 @@ func TestWorkBuddyConversationIsolation(t *testing.T) {
 				h.Del(header)
 			case "duplicate":
 				h.Add(header, id)
+			case "ambiguous-agent":
+				h.Add("User-Agent", "Other")
+			case "other-channel":
+				attempt.ChannelId++
+			case "non-ascii":
+				h.Set(header, "tâsk")
 			case "joined":
 				h.Set(header, "a,b")
 			case "oversize":
@@ -292,6 +301,14 @@ func TestWorkBuddyConversationIsolation(t *testing.T) {
 				attempt.RequestPluginHeaders = []requestpatch.Effect{{Set: map[string]string{header: "changed"}}}
 			case "plugin-removed-key":
 				attempt.RequestPluginRecord = []relaycommon.RequestPluginRecord{{Changes: []relaycommon.RequestPluginChange{{Op: "remove", Path: "prompt_cache_key"}}}}
+			case "header-override":
+				attempt.HeadersOverride = map[string]any{header: "changed"}
+			case "header-pass":
+				attempt.HeadersOverride = map[string]any{"*": ""}
+			case "header-alias":
+				attempt.HeadersOverride = map[string]any{"X-Other": "{client_header:x-conversation-id}"}
+			case "truncated":
+				attempt.RequestPluginRecord = []relaycommon.RequestPluginRecord{{Truncated: 1}}
 			}
 			chat := &dto.GeneralOpenAIRequest{Model: "gpt-6-test", Messages: []dto.Message{{Role: "user", Content: "hello"}}}
 			_, apiErr := textRequestViaResponses(ctx, attempt, capture, chat)

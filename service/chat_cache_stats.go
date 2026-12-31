@@ -114,6 +114,11 @@ func CaptureChatCacheSample(mode, derivedKey string, info *relaycommon.RelayInfo
 	}
 	s := &ChatCacheSample{at: time.Now(), preserve: mode == ChatCachePreserve}
 	if len(body) > 4<<20 {
+		// Skip structural hashing, not key attribution: large conversations
+		// must still contribute their measured input to the right cohort.
+		key := ojson.GetBytesNoCopy(body, "prompt_cache_key").Str
+		s.keyed = key != ""
+		s.derived = s.preserve && s.keyed && key == derivedKey
 		return s
 	}
 	mac := hmac.New(sha256.New, chatCacheSecret())

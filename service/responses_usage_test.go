@@ -88,6 +88,20 @@ func TestChatCacheAnonymousStats(t *testing.T) {
 	assert.Equal(t, int64(1), after.DerivedMeasured-current.Preserve.DerivedMeasured)
 	assert.Equal(t, int64(2100), after.DerivedInputTokens-current.Preserve.DerivedInputTokens)
 	assert.Equal(t, int64(1000), after.DerivedCachedTokens-current.Preserve.DerivedCachedTokens)
+
+	large := []byte(strings.Replace(base, "private-text", strings.Repeat("x", 4<<20), 1))
+	zero := &dto.Usage{InputTokens: 9000, InputTokensDetails: &dto.InputTokenDetails{}}
+	zeroUsage := &dto.Usage{BillingUsage: dto.NewOpenAIResponsesBillingUsage(zero)}
+	CaptureChatCacheSample(ChatCachePreserve, "private-key", info, large).Finish(zeroUsage, nil, false)
+	aborted := relaycommon.NewStreamStatus()
+	aborted.SetEndReason(relaycommon.StreamEndReasonClientGone, nil)
+	CaptureChatCacheSample(ChatCachePreserve, "private-key", info, []byte(base)).Finish(usage, aborted, false)
+	final := GetChatCacheStats().Preserve
+	assert.Equal(t, int64(1), final.Unpaired-after.Unpaired)
+	assert.Equal(t, int64(1), final.Derived-after.Derived)
+	assert.Equal(t, int64(1), final.DerivedMeasured-after.DerivedMeasured)
+	assert.Equal(t, int64(9000), final.DerivedInputTokens-after.DerivedInputTokens)
+	assert.Equal(t, after.DerivedCachedTokens, final.DerivedCachedTokens)
 }
 
 func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
