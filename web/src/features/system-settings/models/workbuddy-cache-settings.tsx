@@ -109,7 +109,6 @@ export function WorkBuddyCacheSettings(props: WorkBuddyCacheSettingsProps) {
               <RadioGroupItem
                 id={`${id}-${option}`}
                 value={option}
-                aria-label={labels[option]}
                 disabled={!policy || (!eligible && option !== 'off')}
               />
               {labels[option]}
