@@ -141,6 +141,18 @@ it('edits the latest JSON draft and saves only the existing policy option', asyn
   )
 })
 
+it('keeps the ping toggle independent of the cache draft', async () => {
+  const user = userEvent.setup()
+  const editor = renderSettings()
+  const interval = screen.getByRole('spinbutton', {
+    name: 'Ping Interval (seconds)',
+  })
+  expect(interval).toBeDisabled()
+  await user.click(screen.getByRole('switch', { name: 'Keep-alive Ping' }))
+  expect(interval).toBeEnabled()
+  expect(JSON.parse(editor.value)).toEqual(policy)
+})
+
 it('defaults to off and removes the breakpoint when leaving preserve', async () => {
   const user = userEvent.setup()
   const editor = renderSettings()
