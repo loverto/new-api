@@ -25,6 +25,7 @@ const cacheSettings = z.object({
   mode: cacheMode,
   user_agent_contains: z.string().optional(),
   developer_breakpoint: z.boolean().optional(),
+  derive_conversation_key: z.boolean().optional(),
 })
 const policySchema = z.object({ workbuddy_cache: cacheSettings.optional() })
 const cacheScope = z.object({
@@ -66,8 +67,11 @@ export function WorkBuddyCacheSettings(props: WorkBuddyCacheSettingsProps) {
   function update(change: Partial<CacheSettings>) {
     if (!policy) return
     const next = { ...cache, ...change }
-    // A mode change should never silently opt into extra cache writes.
-    if (next.mode !== cache.mode) delete next.developer_breakpoint
+    // Preserve options always require an explicit opt-in after a mode change.
+    if (next.mode !== cache.mode) {
+      delete next.developer_breakpoint
+      delete next.derive_conversation_key
+    }
     const omitCache = next.mode === 'off' && Object.keys(next).length === 1
     const updated = {
       ...policy,
@@ -143,18 +147,32 @@ export function WorkBuddyCacheSettings(props: WorkBuddyCacheSettingsProps) {
           </Field>
         )}
         {cache.mode === 'preserve' && (
-          <SettingsSwitchField
-            controlId={`${id}-breakpoint`}
-            label={t('Developer message breakpoint')}
-            description={t(
-              'Request an extra cache breakpoint only if the first developer text block is long enough. This may increase cache write costs.'
-            )}
-            disabled={!eligible}
-            checked={cache.developer_breakpoint ?? false}
-            onCheckedChange={(checked) =>
-              update({ developer_breakpoint: checked || undefined })
-            }
-          />
+          <>
+            <SettingsSwitchField
+              controlId={`${id}-breakpoint`}
+              label={t('Developer message breakpoint')}
+              description={t(
+                'Request an extra cache breakpoint only if the first developer text block is long enough. This may increase cache write costs.'
+              )}
+              disabled={!eligible}
+              checked={cache.developer_breakpoint ?? false}
+              onCheckedChange={(checked) =>
+                update({ developer_breakpoint: checked || undefined })
+              }
+            />
+            <SettingsSwitchField
+              controlId={`${id}-conversation-key`}
+              label={t('Derive conversation cache key')}
+              description={t(
+                'For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. The original ID is never sent upstream. Cache hits are not guaranteed.'
+              )}
+              disabled={!eligible}
+              checked={cache.derive_conversation_key ?? false}
+              onCheckedChange={(checked) =>
+                update({ derive_conversation_key: checked || undefined })
+              }
+            />
+          </>
         )}
       </FieldSet>
       <Separator />
