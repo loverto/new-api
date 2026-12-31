@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -82,6 +83,10 @@ func convertChatResponseFormatToResponsesText(reqFormat *dto.ResponseFormat) jso
 }
 
 func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.GeneralOpenAIRequest) (*dto.OpenAIResponsesRequest, error) {
+	return ChatCompletionsRequestToResponsesRequestWithOptions(ctx, req, &convmeta.Options{})
+}
+
+func ChatCompletionsRequestToResponsesRequestWithOptions(ctx context.Context, req *dto.GeneralOpenAIRequest, options *convmeta.Options) (*dto.OpenAIResponsesRequest, error) {
 	if req == nil {
 		return nil, errors.New("request is nil")
 	}
@@ -93,6 +98,8 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 	}
 
 	var instructionsParts []string
+	preserve := options != nil && options.PreserveChatCachePrefix
+	hasBreakpoint := false
 	inputItems := make([]map[string]any, 0, len(req.Messages))
 	customCallIDs := make(map[string]struct{})
 
@@ -110,6 +117,9 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 				output = ""
 			} else if msg.IsStringContent() {
 				output = msg.StringContent()
+			} else if blocks := markedToolOutput(msg, preserve && callID != ""); blocks != nil {
+				output = blocks
+				hasBreakpoint = true
 			} else {
 				if b, err := kitutil.Marshal(msg.Content); err == nil {
 					output = string(b)
@@ -138,11 +148,13 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 			continue
 		}
 
-		// Prefer mapping system/developer messages into `instructions`.
-		if role == "system" || role == "developer" {
-			if msg.Content == nil {
-				continue
-			}
+		instruction := role == "system" || role == "developer"
+		if instruction && msg.Content == nil {
+			continue
+		}
+		// In prefix mode these messages stay in input, including later
+		// updates. Never combine them, move them, or trim their whitespace.
+		if instruction && !preserve {
 			if msg.IsStringContent() {
 				if s := strings.TrimSpace(msg.StringContent()); s != "" {
 					instructionsParts = append(instructionsParts, s)
@@ -175,8 +187,12 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 			item["content"] = msg.StringContent()
 		} else {
 			parts := msg.ParseContent()
+			rawParts, _ := msg.Content.([]any)
 			contentParts := make([]map[string]any, 0, len(parts))
-			for _, part := range parts {
+			for i, part := range parts {
+				if instruction && part.Type != dto.ContentTypeText {
+					continue // Chat system/developer messages support text only.
+				}
 				switch part.Type {
 				case dto.ContentTypeText:
 					textType := "input_text"
@@ -227,6 +243,17 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 						"type": part.Type,
 					})
 				}
+				// ParseContent can omit unsupported parts. Never move a marker
+				// to a different block, output_text, or an unsupported role.
+				if preserve && (instruction || role == "user") && len(parts) == len(rawParts) && part.Type != dto.ContentTypeVideoUrl {
+					if marker := chatCacheBreakpoint(rawParts[i]); marker != nil {
+						contentParts[len(contentParts)-1]["prompt_cache_breakpoint"] = marker
+						hasBreakpoint = true
+					}
+				}
+			}
+			if instruction && len(contentParts) == 0 {
+				continue
 			}
 			item["content"] = contentParts
 		}
@@ -457,6 +484,9 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 		PromptCacheKey:    promptCacheKeyRaw,
 		EnableThinking:    req.EnableThinking,
 		ThinkingBudget:    req.ThinkingBudget,
+	}
+	if preserve {
+		out.PromptCacheOptions = chatCacheOptions(req.PromptCacheOptions, hasBreakpoint)
 	}
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		out.MaxOutputTokens = lo.ToPtr(maxOutputTokens)

@@ -48,6 +48,7 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { WorkBuddyCacheSettings } from './workbuddy-cache-settings'
 
 const thinkingBlacklistExample = JSON.stringify(
   ['moonshotai/kimi-k2-thinking', 'kimi-k2-thinking', 're:.*@sha256:.*'],
@@ -240,7 +241,7 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
 
           <Separator />
 
-          <div className='space-y-4'>
+          <div className='min-w-0 space-y-4'>
             <div className='flex items-center gap-2'>
               <h3 className='text-base font-semibold'>
                 {t('ChatCompletions -> Responses Compatibility')}
@@ -311,6 +312,10 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
                     </Button>
                   </div>
                   <FormMessage />
+                  <WorkBuddyCacheSettings
+                    value={field.value}
+                    onChange={field.onChange}
+                  />
                 </FormItem>
               )}
             />

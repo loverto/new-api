@@ -7,11 +7,60 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChatCachePrefixControls(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.UnmarshalJsonStr(`{
+		"model":"gpt-test","prompt_cache_key":"fixture",
+		"prompt_cache_options":{"mode":"explicit","ttl":"30m","prewarm":true,"comparison_response_id":"not-forwarded"},
+		"messages":[
+			{"role":"system","content":"  keep whitespace\n"},
+			{"role":"developer","content":[{"type":"text","text":"first"},{"type":"text","text":"second","prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}}]},
+			{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.test/i"},"prompt_cache_breakpoint":{}}]},
+			{"role":"assistant","content":[{"type":"text","text":"ok","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+			{"role":"tool","tool_call_id":"call","content":[{"type":"text","text":"result","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+			{"role":"system","content":"later"}
+		]}`, &req))
+	options := &convmeta.Options{PreserveChatCachePrefix: true}
+	out, err := ChatCompletionsRequestToResponsesRequestWithOptions(t.Context(), &req, options)
+	require.NoError(t, err)
+	assert.Empty(t, out.Instructions)
+	assert.JSONEq(t, `"fixture"`, string(out.PromptCacheKey))
+	assert.JSONEq(t, `{"mode":"explicit","ttl":"30m"}`, string(out.PromptCacheOptions))
+	assert.JSONEq(t, `[
+		{"role":"system","content":"  keep whitespace\n"},
+		{"role":"developer","content":[{"type":"input_text","text":"first"},{"type":"input_text","text":"second","prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}}]},
+		{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/i","detail":"auto","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+		{"role":"assistant","content":[{"type":"output_text","text":"ok"}]},
+		{"type":"function_call_output","call_id":"call","output":[{"type":"input_text","text":"result","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+		{"role":"system","content":"later"}
+	]`, string(out.Input))
+
+	req.Messages = req.Messages[:1]
+	req.PromptCacheKey = ""
+	for _, tc := range []struct{ raw, want string }{
+		{`{"mode":"explicit"}`, ""},
+		{`{"prewarm":true}`, ""},
+		{`{"ttl":"24h"}`, ""},
+		{`{"mode":"implicit","ttl":"30m"}`, `{"mode":"implicit","ttl":"30m"}`},
+	} {
+		req.PromptCacheOptions = json.RawMessage(tc.raw)
+		out, err = ChatCompletionsRequestToResponsesRequestWithOptions(t.Context(), &req, options)
+		require.NoError(t, err)
+		assert.Empty(t, out.PromptCacheKey)
+		assert.Equal(t, tc.want, string(out.PromptCacheOptions))
+	}
+	legacy, err := ChatCompletionsRequestToResponsesRequest(t.Context(), &req)
+	require.NoError(t, err)
+	assert.Empty(t, legacy.PromptCacheOptions)
+	assert.JSONEq(t, `"keep whitespace"`, string(legacy.Instructions))
+}
 
 func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing.T) {
 	req := &dto.GeneralOpenAIRequest{

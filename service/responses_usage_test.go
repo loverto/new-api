@@ -1,7 +1,9 @@
 package service
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -11,6 +13,68 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChatCacheAnonymousStats(t *testing.T) {
+	info := &relaycommon.RelayInfo{UserId: 901, TokenId: 902, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 903}}
+	const base = `{"model":"sample-model","prompt_cache_key":"private-key","tools":[{"name":"private-tool"},{"name":"second"}],"reasoning":{"effort":"high"},"input":[{"role":"developer","content":"private-rules"},{"role":"user","content":"private-text"}]}`
+	raw := &dto.Usage{InputTokens: 2100, InputTokensDetails: &dto.InputTokenDetails{CachedTokens: 1000, CacheWriteTokens: 1200}}
+	usage := &dto.Usage{BillingUsage: dto.NewOpenAIResponsesBillingUsage(raw)}
+	assert.Nil(t, CaptureChatCacheSample("off", info, []byte(base)))
+	start := GetChatCacheStats()
+	for _, body := range []string{
+		base, base, strings.Replace(base, "private-text", "edit", 1),
+		strings.NewReplacer("private-text", "edit", "private-rules", "different", "high", "low", "sample-model", "other-model",
+			`{"name":"private-tool"},{"name":"second"}`, `{"name":"second"},{"name":"private-tool"}`).Replace(base),
+		strings.Replace(base, "private-key", "another", 1),
+	} {
+		CaptureChatCacheSample(ChatCacheObserve, info, []byte(body)).Finish(usage, nil, false)
+	}
+	info.TokenId++
+	CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(usage, nil, true)
+	info.UserId++
+	CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(&dto.Usage{}, nil, false)
+	info.ChannelId++
+	CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(usage, nil, false)
+	for _, reason := range []relaycommon.StreamEndReason{relaycommon.StreamEndReasonClientGone, relaycommon.StreamEndReasonScannerErr} {
+		status := relaycommon.NewStreamStatus()
+		status.SetEndReason(reason, nil)
+		CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(usage, status, false)
+	}
+	sample := CaptureChatCacheSample(ChatCachePreserve, info, []byte(base))
+	sample.Finish(usage, nil, false)
+	old := *sample
+	old.at = sample.at.Add(-chatCacheWindow)
+	assert.Equal(t, int64(1), sample.compare(&old).Unpaired)
+	old.at = sample.at.Add(time.Second)
+	assert.Equal(t, int64(1), sample.compare(&old).Unpaired)
+	current := GetChatCacheStats()
+	assert.Equal(t, 15, current.WindowMinutes)
+	assert.Equal(t, int64(8), current.Observe.Requests-start.Observe.Requests)
+	assert.Equal(t, int64(6), current.Observe.Measured-start.Observe.Measured)
+	assert.Equal(t, int64(3), current.Observe.Compared-start.Observe.Compared)
+	assert.Equal(t, int64(1), current.Observe.Unchanged-start.Observe.Unchanged)
+	assert.Equal(t, int64(1), current.Observe.HistoryChanged-start.Observe.HistoryChanged)
+	assert.Equal(t, int64(1), current.Observe.InstructionChanged-start.Observe.InstructionChanged)
+	assert.Equal(t, int64(2), current.Observe.PrefixChanged-start.Observe.PrefixChanged)
+	assert.Equal(t, int64(1), current.Observe.ToolsChanged-start.Observe.ToolsChanged)
+	assert.Equal(t, int64(1), current.Observe.ModelChanged-start.Observe.ModelChanged)
+	assert.Equal(t, int64(1), current.Observe.SettingsChanged-start.Observe.SettingsChanged)
+	assert.Equal(t, int64(1), current.Preserve.Unpaired-start.Preserve.Unpaired)
+	assert.Equal(t, raw, usage.BillingUsage.OpenAIUsage)
+	encoded, err := common.Marshal(current)
+	require.NoError(t, err)
+	var payload map[string]any
+	require.NoError(t, common.Unmarshal(encoded, &payload))
+	require.Len(t, payload, 3)
+	for _, mode := range []string{"observe", "preserve"} {
+		counters, ok := payload[mode].(map[string]any)
+		require.True(t, ok)
+		for name, v := range counters {
+			assert.IsType(t, float64(0), v, name)
+		}
+	}
+	assert.NotContains(t, string(encoded), "private-")
+}
 
 func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 	operation_setting.SetToolPriceForTest("responses_priced_fn", 5)

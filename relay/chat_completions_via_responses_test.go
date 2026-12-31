@@ -7,19 +7,23 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/siwc"
 	"github.com/QuantumNous/new-api/relay/channel/siwcrelay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +34,8 @@ import (
 type chatResponsesCapture struct {
 	channel.Adaptor
 	channel.ResponsesRequestFinalizer
-	body []byte
+	body  []byte
+	reply *http.Response
 }
 
 func (a *chatResponsesCapture) DoRequest(_ *gin.Context, _ *relaycommon.RelayInfo, body io.Reader) (any, error) {
@@ -39,7 +44,193 @@ func (a *chatResponsesCapture) DoRequest(_ *gin.Context, _ *relaycommon.RelayInf
 		return nil, err
 	}
 	a.body = data
+	if a.reply != nil {
+		return a.reply, nil
+	}
 	return nil, errors.New("stop after request capture")
+}
+
+const chatCacheFixturePolicy = `{"enabled":true,"all_channels":false,"channel_ids":[71],"model_patterns":["^gpt-6-test$"],"workbuddy_cache":{"mode":"preserve","user_agent_contains":"workbuddy"}}`
+
+func chatCacheFixture(t *testing.T, policy string) (*gin.Context, *relaycommon.RelayInfo, *chatResponsesCapture) {
+	t.Helper()
+	const key = "global.chat_completions_to_responses_policy"
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	old, present := common.OptionMap[key]
+	common.OptionMap[key] = policy
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		defer common.OptionMapRWMutex.Unlock()
+		if present {
+			common.OptionMap[key] = old
+		} else {
+			delete(common.OptionMap, key)
+		}
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.Header.Set("User-Agent", "WorkBuddy/fixture")
+	c.Set(common.RequestIdKey, "fixture")
+	info := &relaycommon.RelayInfo{
+		RelayMode:              relayconstant.RelayModeChatCompletions,
+		RequestURLPath:         "/v1/chat/completions",
+		RelayFormat:            relaytypes.RelayFormatOpenAI,
+		RequestConversionChain: []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAI},
+		OriginModelName:        "gpt-6-test",
+		TokenId:                31,
+		UserId:                 41,
+		DisablePing:            true,
+		ShouldIncludeUsage:     true,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeNewAPI,
+			ChannelId:         71,
+			UpstreamModelName: "gpt-6-test",
+		},
+	}
+	adaptor := GetAdaptor(constant.APITypeNewAPI)
+	adaptor.Init(info)
+	return c, info, &chatResponsesCapture{Adaptor: adaptor}
+}
+
+func TestWorkBuddyCacheIsolation(t *testing.T) {
+	const policy = chatCacheFixturePolicy
+	for _, tc := range []struct {
+		name, rule, path, ua, model string
+		channelType, id             int
+	}{
+		{"missing", `{}`, "/v1/chat/completions", "workbuddy", "gpt-6-test", 60, 71},
+		{"off", strings.Replace(policy, "preserve", "off", 1), "/v1/chat/completions", "workbuddy", "gpt-6-test", 60, 71},
+		{"all", strings.Replace(policy, "false", "true", 1), "/v1/chat/completions", "workbuddy", "gpt-6-test", 60, 71},
+		{"type-only", strings.Replace(policy, `"channel_ids":[71]`, `"channel_types":[60]`, 1), "/v1/chat/completions", "workbuddy", "gpt-6-test", 60, 71},
+		{"other-id", policy, "/v1/chat/completions", "workbuddy", "gpt-6-test", 60, 72},
+		{"native", policy, "/v1/responses", "workbuddy", "gpt-6-test", 60, 71},
+		{"claude", policy, "/v1/messages", "workbuddy", "gpt-6-test", 60, 71},
+		{"other-client", policy, "/v1/chat/completions", "other", "gpt-6-test", 60, 71},
+		{"model", policy, "/v1/chat/completions", "workbuddy", "other", 60, 71},
+		{"siwc", policy, "/v1/chat/completions", "workbuddy", "gpt-6-test", constant.ChannelTypeSIWC, 71},
+		{"codex", policy, "/v1/chat/completions", "workbuddy", "gpt-6-test", constant.ChannelTypeCodex, 71},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, info, _ := chatCacheFixture(t, tc.rule)
+			c.Request.URL.Path = tc.path
+			c.Request.Header.Set("User-Agent", tc.ua)
+			info.ChannelType, info.ChannelId = tc.channelType, tc.id
+			assert.Empty(t, service.SelectChatCachePolicy(c, info, tc.model).Mode)
+		})
+	}
+}
+
+func TestWorkBuddyCacheRounds(t *testing.T) {
+	const schema = `{"type":"object","properties":{"z":{"type":"integer","maximum":9007199254740993},"a":{"type":"string"}}}`
+	const tools = `[{"type":"function","function":{"name":"lookup","parameters":` + schema + `,"strict":false}},{"type":"function","function":{"name":"apply","parameters":{"type":"object"}}}]`
+	const base = `{"role":"system","content":"  stable  "},{"role":"user","content":"question"}`
+	const next = base + `,{"role":"assistant","content":"checking","tool_calls":[{"id":"f1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"f1","content":"result"},{"role":"developer","content":"later update"},{"role":"user","content":"next"}`
+	run := func(mode, messages string, stream bool) dto.OpenAIResponsesRequest {
+		t.Helper()
+		c, info, capture := chatCacheFixture(t, strings.Replace(chatCacheFixturePolicy, "preserve", mode, 1))
+		var chat dto.GeneralOpenAIRequest
+		require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-6-test","tools":`+tools+`,"parallel_tool_calls":false,"messages":[`+messages+`],"prompt_cache_options":{"mode":"implicit","ttl":"30m"}}`, &chat))
+		chat.Stream, info.IsStream = &stream, stream
+		const response = `{"id":"resp_fixture","object":"response","status":"completed","model":"gpt-6-test","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":2048,"output_tokens":2,"total_tokens":2050,"input_tokens_details":{"cached_tokens":1536,"cache_write_tokens":1024}}}`
+		contentType, body := "application/json", response
+		if stream {
+			contentType = "text/event-stream"
+			body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":" + response + "}\n\ndata: [DONE]\n\n"
+		}
+		capture.reply = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(body))}
+		usage, apiErr := textRequestViaResponses(c, info, capture, &chat)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		require.NotNil(t, usage.BillingUsage)
+		assert.Equal(t, 2050, usage.TotalTokens)
+		assert.Equal(t, 1536, usage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, 1024, usage.PromptTokensDetails.CacheWriteTokens)
+		assert.False(t, info.ConvOptions().PreserveChatCachePrefix)
+		assert.Equal(t, "/v1/chat/completions", info.RequestURLPath)
+		assert.Equal(t, []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAI, relaytypes.RelayFormatOpenAIResponses}, info.RequestConversionChain)
+		final, _, err := siwc.NormalizeResponses(capture.body)
+		require.NoError(t, err)
+		var sent dto.OpenAIResponsesRequest
+		require.NoError(t, common.Unmarshal(final, &sent))
+		assert.Empty(t, sent.PromptCacheKey)
+		assert.Contains(t, string(sent.Tools), schema)
+		assert.Equal(t, "lookup", ojson.GetBytes(sent.Tools, "0.name").Str)
+		assert.Equal(t, "apply", ojson.GetBytes(sent.Tools, "1.name").Str)
+		assert.Equal(t, "false", string(sent.ParallelToolCalls))
+		return sent
+	}
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	before := service.GetChatCacheStats()
+	off := run("off", next, false)
+	observe := run("observe", next, false)
+	assert.Equal(t, off, observe)
+	assert.JSONEq(t, `"stable\n\nlater update"`, string(observe.Instructions))
+	assert.Empty(t, observe.PromptCacheOptions)
+	first := run("preserve", base, false)
+	second := run("preserve", next, true)
+	assert.Empty(t, second.Instructions)
+	assert.JSONEq(t, `{"mode":"implicit","ttl":"30m"}`, string(second.PromptCacheOptions))
+	assert.Equal(t, string(first.Tools), string(second.Tools))
+	assert.Equal(t, string(off.Tools), string(second.Tools))
+	assert.True(t, strings.HasPrefix(string(second.Input), strings.TrimSuffix(string(first.Input), "]")+","), "previous messages must remain a byte-identical prefix")
+	assert.JSONEq(t, `[
+		{"role":"developer","content":"  stable  "},{"role":"user","content":"question"},
+		{"role":"assistant","content":"checking"},{"type":"function_call","call_id":"f1","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"f1","output":"result"},
+		{"role":"developer","content":"later update"},{"role":"user","content":"next"}
+	]`, string(second.Input))
+	after := service.GetChatCacheStats()
+	assert.Equal(t, int64(1), after.Observe.Requests-before.Observe.Requests)
+	assert.Equal(t, int64(2), after.Preserve.Measured-before.Preserve.Measured)
+	assert.Equal(t, int64(4096), after.Preserve.InputTokens-before.Preserve.InputTokens)
+	assert.Equal(t, int64(3072), after.Preserve.CachedTokens-before.Preserve.CachedTokens)
+	assert.Equal(t, int64(2048), after.Preserve.CacheWriteTokens-before.Preserve.CacheWriteTokens)
+	assert.Equal(t, int64(1), after.Preserve.Extended-before.Preserve.Extended)
+}
+
+func TestWorkBuddyCacheBreakpoints(t *testing.T) {
+	long := strings.Repeat(" word", 1152)
+	for _, tc := range []struct {
+		name, text, options string
+		optIn, remove, want bool
+	}{
+		{"default", long, "", false, false, false},
+		{"short", "short", "", true, false, false},
+		{"long", long, "", true, false, true},
+		{"client-options", long, `{"mode":"implicit"}`, true, false, false},
+		{"respect-override", long, `{"mode":"implicit"}`, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := chatCacheFixturePolicy
+			if tc.optIn {
+				policy = strings.Replace(policy, `"mode":"preserve"`, `"mode":"preserve","developer_breakpoint":true`, 1)
+			}
+			c, info, capture := chatCacheFixture(t, policy)
+			if tc.remove {
+				info.ParamOverride = map[string]any{"operations": []any{
+					map[string]any{"mode": "delete", "path": "prompt_cache_options"},
+					map[string]any{"mode": "delete", "path": "prompt_cache_key"},
+				}}
+			}
+			chat := &dto.GeneralOpenAIRequest{
+				Model: "gpt-6-test", Messages: []dto.Message{{Role: "developer", Content: tc.text}, {Role: "user", Content: "hello"}},
+				PromptCacheKey: "fixture", PromptCacheOptions: json.RawMessage(tc.options),
+			}
+			_, apiErr := textRequestViaResponses(c, info, capture, chat)
+			require.NotNil(t, apiErr)
+			require.NotEmpty(t, capture.body)
+			assert.Equal(t, tc.text, chat.Messages[0].Content)
+			assert.Equal(t, tc.want, ojson.GetBytes(capture.body, "input.0.content.0.prompt_cache_breakpoint.mode").Str == "explicit")
+			assert.Equal(t, !tc.remove, ojson.GetBytes(capture.body, "prompt_cache_key").Str == "fixture")
+			assert.Equal(t, tc.options != "" && !tc.remove, ojson.GetBytes(capture.body, "prompt_cache_options").Exists())
+		})
+	}
 }
 
 func TestChatResponsesFinalizesSIWCOnly(t *testing.T) {
@@ -70,7 +261,7 @@ func TestChatResponsesFinalizesSIWCOnly(t *testing.T) {
 			finalizer, ok := tc.adaptor.(channel.ResponsesRequestFinalizer)
 			require.True(t, ok)
 			capture := &chatResponsesCapture{Adaptor: tc.adaptor, ResponsesRequestFinalizer: finalizer}
-			_, apiErr := relayResponsesRequest(c, info, capture, &request, true)
+			_, apiErr := relayResponsesRequest(c, info, capture, &request, true, "")
 			require.NotNil(t, apiErr)
 			require.NotEmpty(t, capture.body)
 			var sent struct {

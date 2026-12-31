@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/tokenkit"
 
 	"github.com/gin-gonic/gin"
 )
@@ -77,6 +79,7 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	// A chat request takes the outbound plugins and the param override in
 	// chat form, before the conversion.
 	outboundApplied := false
+	var cache service.ChatCachePolicy
 	if chatRequest, ok := request.(*dto.GeneralOpenAIRequest); ok {
 		chatJSON, err := common.Marshal(chatRequest)
 		if err != nil {
@@ -88,6 +91,10 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 
+		cache = service.SelectChatCachePolicy(c, info, chatRequest.Model)
+		canMark := cache.Mode == service.ChatCachePreserve && cache.DeveloperBreakpoint &&
+			len(info.ParamOverride) == 0 && len(chatRequest.PromptCacheOptions) == 0 &&
+			len(chatRequest.PromptCacheRetention) == 0 && !bytes.Contains(chatJSON, []byte(`"prompt_cache_breakpoint"`))
 		chatJSON, apiErr := requestplugin.Outbound(c, info, chatJSON)
 		if apiErr != nil {
 			return nil, apiErr
@@ -104,10 +111,22 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 		if err := common.Unmarshal(chatJSON, &overriddenChatReq); err != nil {
 			return nil, types.NewError(err, types.ErrorCodeChannelParamOverrideInvalid, types.ErrOptionWithSkipRetry())
 		}
+		if cache.Mode != "" && overriddenChatReq.Model != chatRequest.Model {
+			cache = service.ChatCachePolicy{}
+		}
+		if canMark && cache.Mode == service.ChatCachePreserve && !bytes.Contains(chatJSON, []byte(`"prompt_cache_breakpoint"`)) {
+			markInitialDeveloperText(&overriddenChatReq)
+		}
 		request = &overriddenChatReq
 	}
 
+	if cache.Mode == service.ChatCachePreserve {
+		info.ConvOptions().PreserveChatCachePrefix = true
+	}
 	result, err := service.ConvertRequest(c, info, types.RelayFormatOpenAIResponses, request)
+	if cache.Mode == service.ChatCachePreserve {
+		info.ConvOptions().PreserveChatCachePrefix = false
+	}
 	if err != nil {
 		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -115,15 +134,50 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	if !ok {
 		return nil, types.NewError(fmt.Errorf("expected OpenAI responses request, got %T", result.Value), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	// The shared Chat converter copies prompt_cache_key but not the Responses
-	// cache options. Use the post-policy Chat body, never the original ingress.
+	// Direct SIWC retains its existing post-policy pass-through independent
+	// of the opt-in Chat cache profile on New API channels.
 	if chat, ok := request.(*dto.GeneralOpenAIRequest); ok && info.ChannelType == constant.ChannelTypeSIWC {
 		responsesReq.PromptCacheOptions = chat.PromptCacheOptions
 	}
-	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied)
+	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied, cache.Mode)
 }
 
-func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool) (*dto.Usage, *types.NewAPIError) {
+// Explicit markers can cause additional cache writes. This separate opt-in
+// only marks the first long instruction block, never changes the cache mode
+// or TTL, and leaves caller-selected controls and short/dynamic tails alone.
+func markInitialDeveloperText(chat *dto.GeneralOpenAIRequest) {
+	if len(chat.Messages) == 0 || len(chat.PromptCacheOptions) != 0 || len(chat.PromptCacheRetention) != 0 ||
+		!(strings.HasPrefix(chat.Model, "gpt-6") || strings.HasPrefix(chat.Model, "gpt-5.6")) {
+		return
+	}
+	msg := &chat.Messages[0]
+	if msg.Role != "developer" && msg.Role != "system" {
+		return
+	}
+	text, plain := msg.Content.(string)
+	var block map[string]any
+	if !plain {
+		parts, _ := msg.Content.([]any)
+		if len(parts) == 0 {
+			return
+		}
+		block, _ = parts[0].(map[string]any)
+		if block["type"] != dto.ContentTypeText || block["prompt_cache_breakpoint"] != nil {
+			return
+		}
+		text, _ = block["text"].(string)
+	}
+	if len(text) < 1024 || len(text) > 64<<10 || tokenkit.Count(chat.Model, text) < 1024 {
+		return
+	}
+	if plain {
+		block = map[string]any{"type": "text", "text": text}
+		msg.Content = []any{block}
+	}
+	block["prompt_cache_breakpoint"] = map[string]any{"mode": "explicit"}
+}
+
+func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool, cacheMode string) (result *dto.Usage, resultErr *types.NewAPIError) {
 	savedRelayMode := info.RelayMode
 	savedRequestURLPath := info.RequestURLPath
 	defer func() {
@@ -171,6 +225,13 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	}
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, apiErr
+	}
+	if sample := service.CaptureChatCacheSample(cacheMode, info, jsonData); sample != nil {
+		defer func() {
+			if resultErr == nil && c.Request.Context().Err() == nil {
+				sample.Finish(result, info.StreamStatus, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			}
+		}()
 	}
 
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)

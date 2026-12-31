@@ -23,6 +23,11 @@ type Options struct {
 	// it from the channel type.
 	OpenRouterDialect bool
 
+	// PreserveChatCachePrefix keeps instruction messages in their original
+	// positions and translates compatible cache controls on Chat → Responses.
+	// The default retains the historical top-level instructions mapping.
+	PreserveChatCachePrefix bool
+
 	// WebSearch encodes hosted web search for the upstream dialect. Nil, or a
 	// nil result, keeps the default: web_search_options on Chat and the native
 	// hosted tool on Responses, Claude, and Gemini. The host sets it from the

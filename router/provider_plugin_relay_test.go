@@ -2134,6 +2134,48 @@ export function egress(ctx, req) {
 	assert.Equal(t, "openai messages true", record.Get(`#(stage=="outbound").notice.en`).Str)
 	assert.True(t, record.Get(`#(stage=="outbound").changes.#(path=="temperature").overridden`).Bool())
 	assert.Equal(t, "openai_responses temperature 0.2", record.Get(`#(stage=="egress").notice.en`).Str)
+
+	// The scoped profile must also go through the real plugin chain. Save
+	// and then remove the opt-in using only the harness's in-memory database.
+	newAPI := harness.newChannel(constant.ChannelTypeNewAPI, "fixture")
+	newAPI.ParamOverride = &paramOverride
+	harness.install(t, newAPI)
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	maps.Copy(common.OptionMap, previousOptions)
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		defer common.OptionMapRWMutex.Unlock()
+		common.OptionMap = previousOptions
+	})
+	const option = "global.chat_completions_to_responses_policy"
+	const chat = `{"model":"` + relayTestModel + `","messages":[{"role":"system","content":"static"},{"role":"user","content":"hello"},{"role":"developer","content":"update"}],"max_tokens":32}`
+	base := fmt.Sprintf(`{"enabled":true,"all_channels":false,"channel_ids":[%d],"model_patterns":["^%s$"]`, newAPI.Id, relayTestModel)
+	var charged int
+	for _, mode := range []string{"observe", "preserve", ""} {
+		value := base
+		if mode != "" {
+			value += `,"workbuddy_cache":{"mode":"` + mode + `"}`
+		}
+		require.NoError(t, model.UpdateOption(option, value+"}"))
+		harness.upstream.reset()
+		outcome = harness.post(t, "/v1/chat/completions", chat)
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		requests = harness.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Contains(t, requests[0].URL, "/v1/responses")
+		assert.Equal(t, mode == "preserve", gjson.Get(requests[0].Body, "input.2.role").Str == "developer")
+		assert.Equal(t, mode != "preserve", gjson.Get(requests[0].Body, "instructions").Exists())
+		record = gjson.Get(outcome.log.Other, "request_plugins")
+		assert.Equal(t, "openai messages true", record.Get(`#(stage=="outbound").notice.en`).Str)
+		assert.Equal(t, "openai_responses temperature 0.2", record.Get(`#(stage=="egress").notice.en`).Str)
+		if mode == "observe" {
+			charged = outcome.quota
+		}
+		assert.Equal(t, charged, outcome.quota, "the same provider usage must settle identically")
+	}
 }
 
 // Reply checks run on the answer the real handlers write: the client gets the
