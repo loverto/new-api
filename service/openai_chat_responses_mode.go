@@ -69,9 +69,10 @@ const (
 )
 
 type ChatCachePolicy struct {
-	Mode                string `json:"mode"`
-	UserAgentContains   string `json:"user_agent_contains"`
-	DeveloperBreakpoint bool   `json:"developer_breakpoint"`
+	Mode                  string `json:"mode"`
+	UserAgentContains     string `json:"user_agent_contains"`
+	DeveloperBreakpoint   bool   `json:"developer_breakpoint"`
+	DeriveConversationKey bool   `json:"derive_conversation_key"`
 }
 
 // SelectChatCachePolicy is an extra restriction on an already selected Chat

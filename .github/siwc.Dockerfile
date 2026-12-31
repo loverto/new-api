@@ -74,7 +74,7 @@ RUN --network=none set -eo pipefail; \
       ./relay/channel/siwc ./relay/channel/siwcrelay ./relay/channel/deepseek \
       | tee -a /tmp/siwc-tests.log; \
     go test -count=1 -timeout=3m -v ./relay ./service ./router \
-      -run '^Test(WorkBuddyCacheIsolation|WorkBuddyCacheRounds|WorkBuddyCacheBreakpoints|ChatCacheAnonymousStats|ChatCacheStatsPermission|AccessTokenRouteRulesCoverEveryDashboardRoute|RequestPluginsYieldToTheChannel|CalculateTextQuotaSummaryBillsOpenAICacheWriteTokens)$' \
+      -run '^Test(WorkBuddyCacheIsolation|WorkBuddyCacheRounds|WorkBuddyCacheBreakpoints|WorkBuddyConversationKey|WorkBuddyConversationIsolation|ChatCacheAnonymousStats|ChatCacheStatsPermission|AccessTokenRouteRulesCoverEveryDashboardRoute|RequestPluginsYieldToTheChannel|CalculateTextQuotaSummaryBillsOpenAICacheWriteTokens)$' \
       | tee -a /tmp/siwc-tests.log; \
     go test -count=1 -timeout=3m -v ./router ./relay/helper ./controller \
       -run '^Test(SIWCUsagePermission|SIWCChannelUsage|StreamScannerHandler_OrderPreserved|StreamScannerHandler_SkipsNonDataLines)$' \
@@ -85,6 +85,7 @@ RUN --network=none set -eo pipefail; \
     for test in TestBufferSIWCResponses TestNormalizeEventStream TestAggregateResponses \
         TestChatCachePrefixControls TestChatCompletionsRequestToResponsesRequestInstructionsAndTools \
         TestWorkBuddyCacheIsolation TestWorkBuddyCacheRounds TestWorkBuddyCacheBreakpoints \
+        TestWorkBuddyConversationKey TestWorkBuddyConversationIsolation \
         TestChatCacheAnonymousStats TestChatCacheStatsPermission TestAccessTokenRouteRulesCoverEveryDashboardRoute \
         TestRequestPluginsYieldToTheChannel TestCalculateTextQuotaSummaryBillsOpenAICacheWriteTokens \
         TestSIWCUsagePermission TestSIWCChannelUsage TestSIWCLegacyProfile \

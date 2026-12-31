@@ -38,6 +38,11 @@ type ChatCacheCounters struct {
 	ModelChanged       int64 `json:"model_changed"`
 	Extended           int64 `json:"extended"`
 	Unchanged          int64 `json:"unchanged"`
+
+	Derived             int64 `json:"derived"`
+	DerivedMeasured     int64 `json:"derived_measured"`
+	DerivedInputTokens  int64 `json:"derived_input_tokens"`
+	DerivedCachedTokens int64 `json:"derived_cached_tokens"`
 }
 
 func (c *ChatCacheCounters) add(v ChatCacheCounters) {
@@ -47,6 +52,10 @@ func (c *ChatCacheCounters) add(v ChatCacheCounters) {
 	c.CachedTokens += v.CachedTokens
 	c.CacheWriteTokens += v.CacheWriteTokens
 	c.Keyed += v.Keyed
+	c.Derived += v.Derived
+	c.DerivedMeasured += v.DerivedMeasured
+	c.DerivedInputTokens += v.DerivedInputTokens
+	c.DerivedCachedTokens += v.DerivedCachedTokens
 	c.Breakpoints += v.Breakpoints
 	c.Compared += v.Compared
 	c.Unpaired += v.Unpaired
@@ -77,6 +86,7 @@ type ChatCacheSample struct {
 	at                                 time.Time
 	scope                              string
 	preserve, keyed, breakpoint        bool
+	derived                            bool
 	instructions, tools, model, config chatCacheDigest
 	items                              []chatCacheItem
 }
@@ -98,7 +108,7 @@ var (
 // CaptureChatCacheSample sees only the final egress JSON. Never retain a
 // slice, string or ojson.Result pointing into that buffer. Bound both hashing
 // work and retained item count; oversized inputs can still report usage.
-func CaptureChatCacheSample(mode string, info *relaycommon.RelayInfo, body []byte) *ChatCacheSample {
+func CaptureChatCacheSample(mode, derivedKey string, info *relaycommon.RelayInfo, body []byte) *ChatCacheSample {
 	if mode != ChatCacheObserve && mode != ChatCachePreserve {
 		return nil
 	}
@@ -120,6 +130,9 @@ func CaptureChatCacheSample(mode string, info *relaycommon.RelayInfo, body []byt
 		case "prompt_cache_key":
 			cacheKey = v.Str
 			s.keyed = cacheKey != ""
+			// Attribute only a key that survived conversion and actually
+			// reached egress. Never infer provenance from a client key's shape.
+			s.derived = s.preserve && s.keyed && cacheKey == derivedKey
 		case "model":
 			s.model = digest(v.Raw)
 		case "instructions":
@@ -177,6 +190,9 @@ func (s *ChatCacheSample) compare(previous *ChatCacheSample) ChatCacheCounters {
 	c := ChatCacheCounters{Requests: 1}
 	if s.keyed {
 		c.Keyed++
+	}
+	if s.derived {
+		c.Derived++
 	}
 	if s.breakpoint {
 		c.Breakpoints++
@@ -254,6 +270,11 @@ func (s *ChatCacheSample) Finish(usage *dto.Usage, status *relaycommon.StreamSta
 			c.InputTokens = int64(raw.InputTokens)
 			c.CachedTokens = int64(d.CachedTokens)
 			c.CacheWriteTokens = int64(d.CacheWriteTokens)
+			if s.derived {
+				c.DerivedMeasured = 1
+				c.DerivedInputTokens = c.InputTokens
+				c.DerivedCachedTokens = c.CachedTokens
+			}
 		}
 	}
 	second := now.Unix()

@@ -80,6 +80,7 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	// chat form, before the conversion.
 	outboundApplied := false
 	var cache service.ChatCachePolicy
+	var derivedKey string
 	if chatRequest, ok := request.(*dto.GeneralOpenAIRequest); ok {
 		chatJSON, err := common.Marshal(chatRequest)
 		if err != nil {
@@ -114,6 +115,13 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 		if cache.Mode != "" && overriddenChatReq.Model != chatRequest.Model {
 			cache = service.ChatCachePolicy{}
 		}
+		// Only the attempt-local copy may acquire a key. Never undo an explicit
+		// client key, plugin removal or channel override on a retry.
+		if cache.Mode == service.ChatCachePreserve && cache.DeriveConversationKey &&
+			chatRequest.PromptCacheKey == "" && overriddenChatReq.PromptCacheKey == "" && len(info.ParamOverride) == 0 {
+			derivedKey = workBuddyConversationKey(c, info, overriddenChatReq.Model)
+			overriddenChatReq.PromptCacheKey = derivedKey
+		}
 		if canMark && cache.Mode == service.ChatCachePreserve && !bytes.Contains(chatJSON, []byte(`"prompt_cache_breakpoint"`)) {
 			markInitialDeveloperText(&overriddenChatReq)
 		}
@@ -139,7 +147,58 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	if chat, ok := request.(*dto.GeneralOpenAIRequest); ok && info.ChannelType == constant.ChannelTypeSIWC {
 		responsesReq.PromptCacheOptions = chat.PromptCacheOptions
 	}
-	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied, cache.Mode)
+	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied, cache.Mode, derivedKey)
+}
+
+// X-Conversation-Id is an untrusted routing hint, never an identity or a
+// credential. Scope it to the authenticated tenant and selected model, not
+// to message text, request IDs, tool definitions or an individual process.
+func workBuddyConversationKey(c *gin.Context, info *relaycommon.RelayInfo, model string) string {
+	const header = "X-Conversation-Id"
+	if info.IsChannelTest || info.IsPlayground || info.UserId <= 0 || info.TokenId <= 0 ||
+		info.OriginModelName == "" || model == "" || common.CryptoSecret == "" ||
+		c.Request.Method != http.MethodPost || !strings.Contains(strings.ToLower(c.Request.UserAgent()), "workbuddy") {
+		return ""
+	}
+	values := c.Request.Header.Values(header)
+	if len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 256 {
+		return ""
+	}
+	id := values[0]
+	for i := range len(id) {
+		if id[i] < '!' || id[i] > '~' || id[i] == ',' {
+			return ""
+		}
+	}
+	switch strings.ToLower(id) {
+	case "null", "undefined", "none":
+		return ""
+	}
+	for _, effect := range info.RequestPluginHeaders {
+		for _, name := range effect.Remove {
+			if strings.EqualFold(strings.TrimSpace(name), header) {
+				return ""
+			}
+		}
+		for name := range effect.Set {
+			if strings.EqualFold(strings.TrimSpace(name), header) {
+				return ""
+			}
+		}
+	}
+	for _, record := range info.RequestPluginRecord {
+		if record.MoreChanges != 0 || record.Truncated != 0 {
+			return ""
+		}
+		for _, change := range record.Changes {
+			if change.Path == "prompt_cache_key" || change.From == "prompt_cache_key" {
+				return ""
+			}
+		}
+	}
+	scope := fmt.Sprintf("%d:%d:%d:%q:%q:%q:%q", info.ChannelId, info.UserId, info.TokenId,
+		info.UsingGroup, info.OriginModelName, model, id)
+	return common.GenerateHMACWithKey([]byte("workbuddy-prompt-cache-v1:"+common.CryptoSecret), scope)
 }
 
 // Explicit markers can cause additional cache writes. This separate opt-in
@@ -177,7 +236,7 @@ func markInitialDeveloperText(chat *dto.GeneralOpenAIRequest) {
 	block["prompt_cache_breakpoint"] = map[string]any{"mode": "explicit"}
 }
 
-func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool, cacheMode string) (result *dto.Usage, resultErr *types.NewAPIError) {
+func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool, cacheMode, derivedKey string) (result *dto.Usage, resultErr *types.NewAPIError) {
 	savedRelayMode := info.RelayMode
 	savedRequestURLPath := info.RequestURLPath
 	defer func() {
@@ -226,7 +285,7 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, apiErr
 	}
-	if sample := service.CaptureChatCacheSample(cacheMode, info, jsonData); sample != nil {
+	if sample := service.CaptureChatCacheSample(cacheMode, derivedKey, info, jsonData); sample != nil {
 		defer func() {
 			if resultErr == nil && c.Request.Context().Err() == nil {
 				sample.Finish(result, info.StreamStatus, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))

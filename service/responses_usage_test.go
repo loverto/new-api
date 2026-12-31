@@ -19,7 +19,7 @@ func TestChatCacheAnonymousStats(t *testing.T) {
 	const base = `{"model":"sample-model","prompt_cache_key":"private-key","tools":[{"name":"private-tool"},{"name":"second"}],"reasoning":{"effort":"high"},"input":[{"role":"developer","content":"private-rules"},{"role":"user","content":"private-text"}]}`
 	raw := &dto.Usage{InputTokens: 2100, InputTokensDetails: &dto.InputTokenDetails{CachedTokens: 1000, CacheWriteTokens: 1200}}
 	usage := &dto.Usage{BillingUsage: dto.NewOpenAIResponsesBillingUsage(raw)}
-	assert.Nil(t, CaptureChatCacheSample("off", info, []byte(base)))
+	assert.Nil(t, CaptureChatCacheSample("off", "", info, []byte(base)))
 	start := GetChatCacheStats()
 	for _, body := range []string{
 		base, base, strings.Replace(base, "private-text", "edit", 1),
@@ -27,20 +27,20 @@ func TestChatCacheAnonymousStats(t *testing.T) {
 			`{"name":"private-tool"},{"name":"second"}`, `{"name":"second"},{"name":"private-tool"}`).Replace(base),
 		strings.Replace(base, "private-key", "another", 1),
 	} {
-		CaptureChatCacheSample(ChatCacheObserve, info, []byte(body)).Finish(usage, nil, false)
+		CaptureChatCacheSample(ChatCacheObserve, "", info, []byte(body)).Finish(usage, nil, false)
 	}
 	info.TokenId++
-	CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(usage, nil, true)
+	CaptureChatCacheSample(ChatCacheObserve, "", info, []byte(base)).Finish(usage, nil, true)
 	info.UserId++
-	CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(&dto.Usage{}, nil, false)
+	CaptureChatCacheSample(ChatCacheObserve, "", info, []byte(base)).Finish(&dto.Usage{}, nil, false)
 	info.ChannelId++
-	CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(usage, nil, false)
+	CaptureChatCacheSample(ChatCacheObserve, "", info, []byte(base)).Finish(usage, nil, false)
 	for _, reason := range []relaycommon.StreamEndReason{relaycommon.StreamEndReasonClientGone, relaycommon.StreamEndReasonScannerErr} {
 		status := relaycommon.NewStreamStatus()
 		status.SetEndReason(reason, nil)
-		CaptureChatCacheSample(ChatCacheObserve, info, []byte(base)).Finish(usage, status, false)
+		CaptureChatCacheSample(ChatCacheObserve, "", info, []byte(base)).Finish(usage, status, false)
 	}
-	sample := CaptureChatCacheSample(ChatCachePreserve, info, []byte(base))
+	sample := CaptureChatCacheSample(ChatCachePreserve, "", info, []byte(base))
 	sample.Finish(usage, nil, false)
 	old := *sample
 	old.at = sample.at.Add(-chatCacheWindow)
@@ -74,6 +74,20 @@ func TestChatCacheAnonymousStats(t *testing.T) {
 		}
 	}
 	assert.NotContains(t, string(encoded), "private-")
+
+	// Only final, matching keys enter the derived cohort. A normal response
+	// without measured usage is not a zero-cache sample.
+	for _, key := range []string{"", "replaced", "private-key"} {
+		CaptureChatCacheSample(ChatCachePreserve, key, info, []byte(base)).Finish(usage, nil, false)
+	}
+	CaptureChatCacheSample(ChatCachePreserve, "private-key", info, []byte(base)).Finish(usage, nil, true)
+	CaptureChatCacheSample(ChatCachePreserve, "private-key", info, []byte(base)).Finish(&dto.Usage{}, nil, false)
+	after := GetChatCacheStats().Preserve
+	assert.Equal(t, int64(5), after.Keyed-current.Preserve.Keyed)
+	assert.Equal(t, int64(3), after.Derived-current.Preserve.Derived)
+	assert.Equal(t, int64(1), after.DerivedMeasured-current.Preserve.DerivedMeasured)
+	assert.Equal(t, int64(2100), after.DerivedInputTokens-current.Preserve.DerivedInputTokens)
+	assert.Equal(t, int64(1000), after.DerivedCachedTokens-current.Preserve.DerivedCachedTokens)
 }
 
 func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {

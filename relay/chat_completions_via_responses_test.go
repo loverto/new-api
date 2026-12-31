@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
@@ -120,6 +121,183 @@ func TestWorkBuddyCacheIsolation(t *testing.T) {
 			c.Request.Header.Set("User-Agent", tc.ua)
 			info.ChannelType, info.ChannelId = tc.channelType, tc.id
 			assert.Empty(t, service.SelectChatCachePolicy(c, info, tc.model).Mode)
+		})
+	}
+}
+
+func TestWorkBuddyConversationKey(t *testing.T) {
+	policy := strings.Replace(chatCacheFixturePolicy, `"mode":"preserve"`, `"mode":"preserve","derive_conversation_key":true`, 1)
+	const conversation = "synthetic-task-A"
+	const header = "X-Conversation-Id"
+	const model = "gpt-6-test"
+	const base = `{"role":"system","content":"  stable  "},{"role":"user","content":"first"}`
+	const next = base + `,{"role":"assistant","content":"ok"},{"role":"user","content":"next"}`
+	const response = `{"id":"resp_fixture","object":"response","status":"completed","model":"gpt-6-test","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":4096,"output_tokens":2,"total_tokens":4098,"input_tokens_details":{"cached_tokens":3072}}}`
+	// Run the real Chat conversion, then present the exact bytes to a second
+	// Responses ingress, including the default affinity rule and SIWC finalizer.
+	// Both HTTP boundaries are in-memory fixtures; no provider request.
+	run := func(messages, id, clientKey string, stream bool) string {
+		t.Helper()
+		c, info, capture := chatCacheFixture(t, policy)
+		c.Request.Header.Set(header, id)
+		c.Request.Header.Set("User-Agent", "desktop WoRkBuDdY/fixture")
+		info.IsStream = stream
+		var chat dto.GeneralOpenAIRequest
+		require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-6-test","messages":[`+messages+`],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`, &chat))
+		chat.Stream, chat.PromptCacheKey = &stream, clientKey
+		contentType, body := "application/json", response
+		if stream {
+			contentType = "text/event-stream"
+			body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":" + response + "}\n\ndata: [DONE]\n\n"
+		}
+		capture.reply = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body))}
+		usage, apiErr := textRequestViaResponses(c, info, capture, &chat)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 3072, usage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, clientKey, chat.PromptCacheKey)
+		assert.Equal(t, id, c.Request.Header.Get(header))
+		headers := make(http.Header)
+		require.NoError(t, capture.SetupRequestHeader(c, &headers, info))
+		assert.Empty(t, headers.Get(header))
+
+		cloud, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cloud.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(capture.body)))
+		cloud.Request.Header.Set("Content-Type", "application/json")
+		t.Cleanup(func() { common.CleanupBodyStorage(cloud) })
+		service.GetPreferredChannelByAffinity(cloud, model, "default")
+		override, matched := service.ApplyChannelAffinityOverrideTemplate(cloud, nil)
+		require.True(t, matched, "the next hop must see a routable key")
+		common.SetContextKey(cloud, constant.ContextKeyOriginalModel, model)
+		common.SetContextKey(cloud, constant.ContextKeyChannelType, constant.ChannelTypeSIWC)
+		common.SetContextKey(cloud, constant.ContextKeyChannelParamOverride, override)
+		var req dto.OpenAIResponsesRequest
+		require.NoError(t, common.Unmarshal(capture.body, &req))
+		upstream := relaycommon.GenRelayInfoResponses(cloud, &req)
+		_, wire, closer, apiErr := PrepareResponsesRequest(cloud, upstream, &req)
+		require.Nil(t, apiErr)
+		defer closer.Close()
+		final, err := io.ReadAll(wire)
+		require.NoError(t, err)
+		key := ojson.GetBytes(final, "prompt_cache_key").Str
+		require.NotEmpty(t, key)
+		assert.True(t, key == ojson.GetBytes(capture.body, "prompt_cache_key").Str)
+		assert.False(t, strings.Contains(string(final), id))
+		assert.Equal(t, "developer", ojson.GetBytes(final, "input.0.role").Str)
+		assert.Equal(t, "  stable  ", ojson.GetBytes(final, "input.0.content").Str)
+		assert.Equal(t, "lookup", ojson.GetBytes(final, "tools.0.name").Str)
+		assert.False(t, ojson.GetBytes(final, "prompt_cache_options").Exists())
+		return key
+	}
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	before := service.GetChatCacheStats().Preserve
+	first := run(base, conversation, "", false)
+	other := run(base, "synthetic-task-B", "", true)
+	second := run(next, conversation, "", true)
+	assert.True(t, first == second && first != other)
+	assert.LessOrEqual(t, len(first), 64)
+	assert.Equal(t, "caller-key", run(next, conversation, "caller-key", false))
+	after := service.GetChatCacheStats().Preserve
+	assert.Equal(t, int64(4), after.Keyed-before.Keyed)
+	assert.Equal(t, int64(3), after.Derived-before.Derived)
+	assert.Equal(t, int64(3), after.DerivedMeasured-before.DerivedMeasured)
+	assert.Equal(t, int64(12288), after.DerivedInputTokens-before.DerivedInputTokens)
+	assert.Equal(t, int64(9216), after.DerivedCachedTokens-before.DerivedCachedTokens)
+	assert.Equal(t, int64(1), after.Extended-before.Extended)
+	summary, err := common.Marshal(after)
+	require.NoError(t, err)
+	assert.False(t, strings.Contains(string(summary), first) || strings.Contains(string(summary), conversation))
+}
+
+func TestWorkBuddyConversationIsolation(t *testing.T) {
+	policy := strings.Replace(chatCacheFixturePolicy, `"mode":"preserve"`, `"mode":"preserve","derive_conversation_key":true`, 1)
+	const header = "X-Conversation-Id"
+	const id = "synthetic-task"
+	c, info, _ := chatCacheFixture(t, policy)
+	c.Request.Header.Set(header, id)
+	key := workBuddyConversationKey(c, info, info.OriginModelName)
+	require.NotEmpty(t, key)
+	for _, field := range []string{"channel", "user", "token", "group", "origin", "outgoing"} {
+		t.Run(field, func(t *testing.T) {
+			ctx, attempt, _ := chatCacheFixture(t, policy)
+			ctx.Request.Header.Set(header, id)
+			switch field {
+			case "channel":
+				attempt.ChannelId++
+			case "user":
+				attempt.UserId++
+			case "token":
+				attempt.TokenId++
+			case "group":
+				attempt.UsingGroup = "another"
+			case "origin":
+				attempt.OriginModelName = "gpt-other"
+			case "outgoing":
+				attempt.UpstreamModelName = "gpt-other"
+			}
+			other := workBuddyConversationKey(ctx, attempt, attempt.UpstreamModelName)
+			assert.True(t, other != "" && other != key)
+		})
+	}
+	for _, scenario := range []string{
+		"default", "off", "observe", "blank-filter-other-client", "missing", "duplicate", "joined",
+		"oversize", "space", "placeholder", "user", "token", "test", "passthrough", "native", "override",
+		"plugin-remove", "plugin-set", "plugin-removed-key",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			rule := policy
+			switch scenario {
+			case "default":
+				rule = chatCacheFixturePolicy
+			case "off", "observe":
+				rule = strings.Replace(policy, "preserve", scenario, 1)
+			case "blank-filter-other-client":
+				rule = strings.Replace(policy, `"workbuddy"`, `""`, 1)
+			}
+			ctx, attempt, capture := chatCacheFixture(t, rule)
+			h := ctx.Request.Header
+			h.Set(header, id)
+			switch scenario {
+			case "blank-filter-other-client":
+				h.Set("User-Agent", "Other")
+			case "missing":
+				h.Del(header)
+			case "duplicate":
+				h.Add(header, id)
+			case "joined":
+				h.Set(header, "a,b")
+			case "oversize":
+				h.Set(header, strings.Repeat("x", 257))
+			case "space":
+				h.Set(header, "a b")
+			case "placeholder":
+				h.Set(header, "null")
+			case "user":
+				attempt.UserId = 0
+			case "token":
+				attempt.TokenId = 0
+			case "test":
+				attempt.IsChannelTest = true
+			case "passthrough":
+				attempt.ChannelSetting.PassThroughBodyEnabled = true
+			case "native":
+				ctx.Request.URL.Path = "/v1/responses"
+			case "override":
+				attempt.ParamOverride = map[string]any{"operations": []any{map[string]any{"mode": "delete", "path": "prompt_cache_key"}}}
+			case "plugin-remove":
+				attempt.RequestPluginHeaders = []requestpatch.Effect{{Remove: []string{"x-conversation-id"}}}
+			case "plugin-set":
+				attempt.RequestPluginHeaders = []requestpatch.Effect{{Set: map[string]string{header: "changed"}}}
+			case "plugin-removed-key":
+				attempt.RequestPluginRecord = []relaycommon.RequestPluginRecord{{Changes: []relaycommon.RequestPluginChange{{Op: "remove", Path: "prompt_cache_key"}}}}
+			}
+			chat := &dto.GeneralOpenAIRequest{Model: "gpt-6-test", Messages: []dto.Message{{Role: "user", Content: "hello"}}}
+			_, apiErr := textRequestViaResponses(ctx, attempt, capture, chat)
+			require.NotNil(t, apiErr) // intentional stop at capture
+			require.NotEmpty(t, capture.body)
+			assert.False(t, ojson.GetBytes(capture.body, "prompt_cache_key").Exists())
 		})
 	}
 }
@@ -261,7 +439,7 @@ func TestChatResponsesFinalizesSIWCOnly(t *testing.T) {
 			finalizer, ok := tc.adaptor.(channel.ResponsesRequestFinalizer)
 			require.True(t, ok)
 			capture := &chatResponsesCapture{Adaptor: tc.adaptor, ResponsesRequestFinalizer: finalizer}
-			_, apiErr := relayResponsesRequest(c, info, capture, &request, true, "")
+			_, apiErr := relayResponsesRequest(c, info, capture, &request, true, "", "")
 			require.NotNil(t, apiErr)
 			require.NotEmpty(t, capture.body)
 			var sent struct {
