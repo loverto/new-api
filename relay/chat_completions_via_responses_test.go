@@ -213,6 +213,145 @@ func TestWorkBuddyConversationKey(t *testing.T) {
 	assert.False(t, strings.Contains(string(summary), first) || strings.Contains(string(summary), conversation))
 }
 
+// A body-only capture cannot detect a missing Responses routing header.
+// Use the real New API transport and feed the wire request to SIWC's
+// standard affinity template, not a hand-built pass_headers override.
+func TestWorkBuddySessionAffinity(t *testing.T) {
+	service.InitHttpClient()
+	type wireRequest struct {
+		path    string
+		headers http.Header
+		body    []byte
+	}
+	requests := make(chan wireRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests <- wireRequest{r.URL.Path, r.Header.Clone(), body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_fixture","object":"response","status":"completed","model":"gpt-6-test","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":4096,"output_tokens":2,"total_tokens":4098,"input_tokens_details":{"cached_tokens":0}}}`)
+	}))
+	defer server.Close()
+
+	policy := strings.Replace(chatCacheFixturePolicy, `"mode":"preserve"`, `"mode":"preserve","derive_conversation_key":true`, 1)
+	const model = "gpt-6-test"
+	const id = "synthetic-conversation"
+	// Reuse one adaptor to catch leaking the first hint into other requests.
+	adaptor := GetAdaptor(constant.APITypeNewAPI)
+	var firstKey string
+	for _, scenario := range []string{
+		"first", "client-key", "disabled", "observe", "conflicting-session", "conflicting-thread",
+		"plugin-removal", "plugin-set", "channel-session", "channel-alias", "follow-up", "other-user",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			rule := policy
+			if scenario == "disabled" {
+				rule = chatCacheFixturePolicy
+			} else if scenario == "observe" {
+				rule = strings.Replace(policy, "preserve", "observe", 1)
+			}
+			c, info, _ := chatCacheFixture(t, rule)
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("X-Conversation-Id", id)
+			info.ChannelBaseUrl = server.URL
+			chat := &dto.GeneralOpenAIRequest{Model: model, Messages: []dto.Message{
+				{Role: "system", Content: "  stable  "}, {Role: "user", Content: "first"},
+			}}
+			var wantHeader string
+			switch scenario {
+			case "client-key":
+				chat.PromptCacheKey = "existing"
+			case "conflicting-session":
+				c.Request.Header.Set("Session-Id", "caller")
+			case "conflicting-thread":
+				c.Request.Header.Set("Thread_id", "other")
+			case "plugin-removal":
+				info.RequestPluginHeaders = []requestpatch.Effect{{Remove: []string{"Session_id"}}}
+			case "plugin-set":
+				wantHeader = "from-plugin"
+				info.RequestPluginHeaders = []requestpatch.Effect{{Set: map[string]string{"Session-Id": wantHeader}}}
+			case "channel-session":
+				wantHeader = "from-policy"
+				info.HeadersOverride = map[string]any{"SESSION-ID": wantHeader}
+			case "channel-alias":
+				info.HeadersOverride = map[string]any{"session_id": "from-policy"}
+			case "follow-up":
+				chat.Messages = append(chat.Messages, dto.Message{Role: "assistant", Content: "ok"}, dto.Message{Role: "user", Content: "next"})
+				info.HeadersOverride = map[string]any{"X-Fixture": "preserved"}
+			case "other-user":
+				info.UserId++
+			}
+			adaptor.Init(info)
+			_, apiErr := textRequestViaResponses(c, info, adaptor, chat)
+			require.Nil(t, apiErr)
+			wire := <-requests
+			require.Equal(t, "/v1/responses", wire.path)
+			assert.Empty(t, wire.headers.Values("X-Conversation-Id"))
+			assert.Empty(t, wire.headers.Values("Thread-Id"))
+			assert.Empty(t, wire.headers.Values("Thread_id"))
+			assert.False(t, strings.Contains(string(wire.body), id))
+			assert.False(t, info.UseRuntimeHeadersOverride)
+			assert.Empty(t, info.RuntimeHeadersOverride)
+			key := ojson.GetBytes(wire.body, "prompt_cache_key").Str
+			switch scenario {
+			case "client-key":
+				assert.Equal(t, "existing", key)
+			case "disabled", "observe":
+				assert.Empty(t, key)
+			default:
+				require.NotEmpty(t, key)
+				assert.NotEqual(t, id, key)
+			}
+			if scenario == "channel-alias" {
+				assert.Equal(t, []string{"from-policy"}, wire.headers.Values("Session_id"))
+			} else {
+				assert.Empty(t, wire.headers.Values("Session_id"))
+			}
+			switch scenario {
+			case "first":
+				firstKey = key
+			case "follow-up":
+				assert.Equal(t, "preserved", wire.headers.Get("X-Fixture"))
+				assert.True(t, firstKey == key)
+			case "other-user":
+				assert.True(t, firstKey != key)
+			default:
+				assert.Equal(t, wantHeader, wire.headers.Get("Session-Id"))
+				return
+			}
+			assert.Empty(t, c.Request.Header.Values("Session-Id"))
+			require.Len(t, wire.headers.Values("Session-Id"), 1)
+			require.True(t, wire.headers.Get("Session-Id") == key)
+			cloud, _ := gin.CreateTestContext(httptest.NewRecorder())
+			cloud.Request = httptest.NewRequest(http.MethodPost, wire.path, strings.NewReader(string(wire.body)))
+			cloud.Request.Header = wire.headers
+			defer common.CleanupBodyStorage(cloud)
+			service.GetPreferredChannelByAffinity(cloud, model, "default")
+			override, matched := service.ApplyChannelAffinityOverrideTemplate(cloud, nil)
+			require.True(t, matched)
+			common.SetContextKey(cloud, constant.ContextKeyOriginalModel, model)
+			common.SetContextKey(cloud, constant.ContextKeyChannelType, constant.ChannelTypeSIWC)
+			common.SetContextKey(cloud, constant.ContextKeyChannelParamOverride, override)
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal(wire.body, &req))
+			upstream := relaycommon.GenRelayInfoResponses(cloud, &req)
+			_, body, closer, apiErr := PrepareResponsesRequest(cloud, upstream, &req)
+			require.Nil(t, apiErr)
+			defer closer.Close()
+			final, err := io.ReadAll(body)
+			require.NoError(t, err)
+			assert.True(t, upstream.UseRuntimeHeadersOverride && upstream.RuntimeHeadersOverride["session-id"] == key)
+			assert.True(t, ojson.GetBytes(final, "prompt_cache_key").Str == key)
+			assert.Equal(t, "developer", ojson.GetBytes(final, "input.0.role").Str)
+			assert.Equal(t, "  stable  ", ojson.GetBytes(final, "input.0.content").Str)
+			assert.False(t, ojson.GetBytes(final, "prompt_cache_options").Exists())
+		})
+	}
+}
+
 func TestWorkBuddyConversationIsolation(t *testing.T) {
 	policy := strings.Replace(chatCacheFixturePolicy, `"mode":"preserve"`, `"mode":"preserve","derive_conversation_key":true`, 1)
 	const header = "X-Conversation-Id"

@@ -1239,7 +1239,7 @@
     "Developer message breakpoint": "開發者訊息快取中斷點",
     "Request an extra cache breakpoint only if the first developer text block is long enough. This may increase cache write costs.": "僅在第一段開發者文字夠長時要求額外的快取中斷點，可能增加快取寫入費用。",
     "Derive conversation cache key": "衍生對話快取鍵",
-    "For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. The original ID is never sent upstream. Cache hits are not guaranteed.": "僅當 Chat 請求符合路由條件、User-Agent 包含 WorkBuddy 且未提供快取鍵時，伺服器才會從 X-Conversation-Id 衍生獨立的快取鍵。伺服器不會將原始 ID 傳送至上游。此設定不保證快取命中。",
+    "For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. Unless this conflicts with existing session metadata or header policies, the server uses the same key for both prompt_cache_key and Session-Id upstream so downstream services can route requests by session. The original ID is never forwarded. Cache hits are not guaranteed.": "僅當 Chat 請求符合比對條件、未帶快取鍵且 User-Agent 包含 WorkBuddy 時，伺服器才會從 X-Conversation-Id 衍生隔離鍵。若與現有工作階段中繼資料及請求標頭政策皆無衝突，伺服器會將送往上游的 prompt_cache_key 和 Session-Id 設為相同的衍生值，方便下游依工作階段路由。伺服器不會轉送原始 ID，也不保證快取命中。",
     "Anonymous cache diagnostics": "匿名快取診斷",
     "Last {{minutes}} minutes on this node. Requests are paired for comparison by structure only and may belong to different sessions.": "本節點最近 {{minutes}} 分鐘的資料。僅依請求結構挑選比對對象，無法據此確認請求來自同一工作階段。",
     "Failed to load cache diagnostics": "無法載入快取診斷資料",

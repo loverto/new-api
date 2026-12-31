@@ -164,7 +164,7 @@ export function WorkBuddyCacheSettings(props: WorkBuddyCacheSettingsProps) {
               controlId={`${id}-conversation-key`}
               label={t('Derive conversation cache key')}
               description={t(
-                'For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. The original ID is never sent upstream. Cache hits are not guaranteed.'
+                'For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. Unless this conflicts with existing session metadata or header policies, the server uses the same key for both prompt_cache_key and Session-Id upstream so downstream services can route requests by session. The original ID is never forwarded. Cache hits are not guaranteed.'
               )}
               disabled={!eligible}
               checked={cache.derive_conversation_key ?? false}

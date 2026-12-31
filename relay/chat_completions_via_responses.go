@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/newapi"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -211,6 +213,46 @@ func workBuddyConversationKey(c *gin.Context, info *relaycommon.RelayInfo, model
 	return common.GenerateHMAC("workbuddy-prompt-cache-v1:" + scope)
 }
 
+// Session-Id is a Responses routing hint, not a credential. Never replace
+// existing session metadata or undo a plugin's decision to remove it. Check
+// both spellings because intermediaries can normalize '_' and '-' differently.
+func workBuddySessionHeaderAvailable(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	reserved := func(name string) bool {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "session-id", "session_id", "thread-id", "thread_id",
+			"x-codex-turn-state", "x-codex-window-id", "x-codex-parent-thread-id":
+			return true
+		}
+		return false
+	}
+	for name := range c.Request.Header {
+		if reserved(name) {
+			return false
+		}
+	}
+	for name := range info.HeadersOverride {
+		if reserved(name) {
+			return false
+		}
+	}
+	if info.UseRuntimeHeadersOverride {
+		return false
+	}
+	for _, effect := range info.RequestPluginHeaders {
+		for _, name := range effect.Remove {
+			if reserved(name) {
+				return false
+			}
+		}
+		for name := range effect.Set {
+			if reserved(name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Explicit markers can cause additional cache writes. This separate opt-in
 // only marks the first long instruction block, never changes the cache mode
 // or TTL, and leaves caller-selected controls and short/dynamic tails alone.
@@ -294,6 +336,16 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	}
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, apiErr
+	}
+	// ChatGPT uses the Responses session-id header for cache affinity. The
+	// next New API hop uses the body key to select its pass_headers rule.
+	// Only mirror our own scoped key if it survived conversion unchanged.
+	// https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/core/src/client.rs#L865-L874
+	if derivedKey != "" && cacheMode == service.ChatCachePreserve && info.ChannelType == constant.ChannelTypeNewAPI {
+		if a, ok := adaptor.(*newapi.Adaptor); ok && workBuddySessionHeaderAvailable(c, info) &&
+			ojson.GetBytesNoCopy(jsonData, "prompt_cache_key").Str == derivedKey {
+			adaptor = a.WithResponsesSessionID(derivedKey)
+		}
 	}
 	if sample := service.CaptureChatCacheSample(cacheMode, derivedKey, info, jsonData); sample != nil {
 		defer func() {

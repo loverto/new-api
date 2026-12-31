@@ -1239,7 +1239,7 @@
     "Developer message breakpoint": "開発者メッセージのキャッシュブレークポイント",
     "Request an extra cache breakpoint only if the first developer text block is long enough. This may increase cache write costs.": "開発者の最初のテキストブロックが十分に長い場合にのみ、追加のキャッシュブレークポイントを要求します。キャッシュの書き込み料金が増える場合があります。",
     "Derive conversation cache key": "会話ごとにキャッシュキーを導出",
-    "For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. The original ID is never sent upstream. Cache hits are not guaranteed.": "ルーティング条件に一致する Chat リクエストにキャッシュキーがなく、User-Agent に WorkBuddy が含まれる場合に限り、サーバーは X-Conversation-Id から独立したキーを導出します。元の ID は上流に送信しません。キャッシュヒットは保証されません。",
+    "For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. Unless this conflicts with existing session metadata or header policies, the server uses the same key for both prompt_cache_key and Session-Id upstream so downstream services can route requests by session. The original ID is never forwarded. Cache hits are not guaranteed.": "条件に一致する Chat リクエストにキャッシュキーがなく、User-Agent に WorkBuddy が含まれる場合に限り、サーバーは X-Conversation-Id から独立したキーを生成します。既存のセッションメタデータやヘッダーポリシーと競合しない場合、上流に送る prompt_cache_key と Session-Id に同じ生成値を設定し、下流でセッション単位のルーティングを可能にします。元の ID は転送しません。キャッシュヒットは保証されません。",
     "Anonymous cache diagnostics": "匿名キャッシュ診断",
     "Last {{minutes}} minutes on this node. Requests are paired for comparison by structure only and may belong to different sessions.": "このノードの直近 {{minutes}} 分間のデータです。比較候補はリクエストの構造だけで選ぶため、同じセッションに属するとは限りません。",
     "Failed to load cache diagnostics": "キャッシュ診断データの読み込みに失敗しました",

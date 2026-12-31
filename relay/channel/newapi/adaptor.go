@@ -21,6 +21,15 @@ type Adaptor struct {
 	openaiAdaptor openai.Adaptor
 	claudeAdaptor claude.Adaptor
 	geminiAdaptor gemini.Adaptor
+
+	responsesSessionID string
+}
+
+// WithResponsesSessionID binds a routing hint to a single send, not the
+// incoming request, a shared channel, or a later attempt using this adaptor.
+func (a Adaptor) WithResponsesSessionID(id string) *Adaptor {
+	a.responsesSessionID = id
+	return &a
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
@@ -39,6 +48,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("Authorization", "Bearer "+info.ApiKey)
+	if a.responsesSessionID != "" && info.RelayMode == relayconstant.RelayModeResponses && info.RelayFormat == types.RelayFormatOpenAI {
+		req.Set("Session-Id", a.responsesSessionID)
+	}
 
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:

@@ -189,6 +189,8 @@ it('removes only the conversation key option when switched off', async () => {
   expect(derive).toHaveAccessibleDescription(
     /X-Conversation-Id.*User-Agent.*WorkBuddy/
   )
+  expect(derive).toHaveAccessibleDescription(/prompt_cache_key/)
+  expect(derive).toHaveAccessibleDescription(/Session-Id/)
   derive.focus()
   await user.keyboard(' ')
   expect(derive).not.toBeChecked()

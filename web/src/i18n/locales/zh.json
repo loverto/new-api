@@ -1239,7 +1239,7 @@
     "Developer message breakpoint": "开发者消息缓存断点",
     "Request an extra cache breakpoint only if the first developer text block is long enough. This may increase cache write costs.": "仅当首段开发者文本足够长时请求额外的缓存断点，可能增加缓存写入费用。",
     "Derive conversation cache key": "派生会话缓存键",
-    "For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. The original ID is never sent upstream. Cache hits are not guaranteed.": "仅当 Chat 请求符合路由条件、User-Agent 包含 WorkBuddy 且未提供缓存键时，服务器才会从 X-Conversation-Id 派生隔离的缓存键。服务器不会向上游发送原始 ID。此设置不保证缓存命中。",
+    "For matching Chat requests without a cache key, the server derives an isolated key from X-Conversation-Id only if the User-Agent contains WorkBuddy. Unless this conflicts with existing session metadata or header policies, the server uses the same key for both prompt_cache_key and Session-Id upstream so downstream services can route requests by session. The original ID is never forwarded. Cache hits are not guaranteed.": "仅当 Chat 请求符合匹配条件、未携带缓存键且 User-Agent 包含 WorkBuddy 时，服务器才从 X-Conversation-Id 派生隔离键。若与已有会话元数据和请求头策略均无冲突，服务器会将发往上游的 prompt_cache_key 和 Session-Id 设为同一派生值，便于下游按会话路由。服务器不会转发原始 ID，也不保证缓存命中。",
     "Anonymous cache diagnostics": "匿名缓存诊断",
     "Last {{minutes}} minutes on this node. Requests are paired for comparison by structure only and may belong to different sessions.": "本节点近 {{minutes}} 分钟的数据。仅按请求结构选取对比候选，无法据此确认请求来自同一会话。",
     "Failed to load cache diagnostics": "加载缓存诊断数据失败",
