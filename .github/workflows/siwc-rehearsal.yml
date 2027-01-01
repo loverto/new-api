@@ -28,9 +28,11 @@ jobs:
         run: |
           set -euo pipefail
           archive=new-api-siwc-linux-amd64-289f831ac30d.tar.gz
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18123842711/zip" > release.zip 2>download.err ||
-            { echo 'Original artifact unavailable'; exit 1; }
-          echo 'fd10240f4d2a90d855652f3f155c59330f0155c32801a34b57091529e9aa67ed  release.zip' | sha256sum -c
+          # Snapshot 保存的是原制品 18123842711，而非从旧提交重新构建的镜像。
+          python3 -IB "$GITHUB_WORKSPACE/.github/siwc_snapshot.py" \
+            --run 52471300028 --attempt 1 --commit 289f831ac30d00fa6b30a068de8fb403ba813815 \
+            fetch --arch amd64 --output release.zip \
+            --sha256 fd10240f4d2a90d855652f3f155c59330f0155c32801a34b57091529e9aa67ed
           unzip -p release.zip "$archive" > "$archive"
           echo "604e16daa8557af71f3efdea6936743355c6ddc9a90b91c9bc11e3f48829a8d1  $archive" | sha256sum -c
           docker load -i "$archive"

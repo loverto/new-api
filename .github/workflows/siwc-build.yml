@@ -149,11 +149,39 @@ jobs:
             "$IMAGE" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > SOURCE.txt
           cat SOURCE.txt "$file.sha256" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Store CI artifacts only
+      - name: Store the original image ZIP for this build attempt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: new-api-siwc-linux-${{ matrix.arch }}-${{ github.sha }}
+          # 首轮沿用既有名称；重跑须整轮执行，不跨代次拼装镜像。
+          name: new-api-siwc-linux-${{ matrix.arch }}-${{ github.sha }}${{ github.run_attempt != '1' && format('-r{0}', github.run_attempt) || '' }}
           path: artifacts/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  snapshot:
+    name: Publish verified SIWC snapshot
+    needs: [database, build]
+    if: github.repository == 'loverto/new-api' && github.ref == 'refs/heads/siwc/rc53-compat' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/siwc_snapshot.py
+            /.github/test_siwc_snapshot.py
+      - name: Check release and recovery guards
+        run: python3 -IB -m unittest discover -s .github -p test_siwc_snapshot.py
+      - name: Publish original ZIPs as a prerelease, never Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -IB .github/siwc_snapshot.py \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA" \
+            prepare --publish
