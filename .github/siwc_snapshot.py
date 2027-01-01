@@ -57,13 +57,20 @@ def api(path, method="GET", data=None):
 
 def download(endpoint, path):
     """获取服务端 ZIP 原字节；解压再压缩会改变部署端锁定的摘要。"""
+    # Actions 的 /zip 接口先返回重定向，强求二进制响应会被拒绝（415）。
+    # Release 附件则必须显式请求二进制，否则拿到的是元数据。
+    accept = (
+        "application/octet-stream"
+        if endpoint.startswith("releases/assets/")
+        else "application/vnd.github+json"
+    )
     with path.open("xb") as stream:
         gh(
             "api",
             "--hostname",
             "github.com",
             "-H",
-            "Accept: application/octet-stream",
+            f"Accept: {accept}",
             f"{API}/{endpoint}",
             out=stream,
         )

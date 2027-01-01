@@ -182,6 +182,18 @@ class SnapshotTest(unittest.TestCase):
         arch = {"actions/artifacts/3/zip": "amd64", "actions/artifacts/4/zip": "arm64"}[endpoint]
         path.write_bytes((self.root / self.build.filename(arch)).read_bytes())
 
+    def test_download_media_types(self):
+        """两种 GitHub API 的协商规则不同，验证真实下载函数构造的请求。"""
+        for endpoint, accept in [
+            ("actions/artifacts/3/zip", "application/vnd.github+json"),
+            ("releases/assets/4", "application/octet-stream"),
+        ]:
+            with self.subTest(endpoint=endpoint), patch.object(siwc, "gh") as cli:
+                siwc.download(endpoint, self.root / endpoint.split("/")[0])
+                args = cli.call_args.args
+                self.assertEqual(args[args.index("-H") + 1], f"Accept: {accept}")
+                self.assertEqual(args[-1], f"repos/loverto/new-api/{endpoint}")
+
     def test_conflict_does_not_replace_assets(self):
         files = self.build.prepare(self.root, [self.root])
         self.build.publish(files)
